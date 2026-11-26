@@ -3,6 +3,7 @@ package dev.felix.mavensearch.service
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import dev.felix.mavensearch.cache.SearchCache
 import dev.felix.mavensearch.model.ArtifactCoordinates
 import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ArtifactVersionList
@@ -18,6 +19,7 @@ import dev.felix.mavensearch.source.SourceCapability
 import dev.felix.mavensearch.source.central.CentralUrls
 import dev.felix.mavensearch.source.supports
 import dev.felix.mavensearch.verify.JarClassVerifier
+import dev.felix.mavensearch.verify.JarProbeException
 
 /**
  * application 级服务：搜索结果与项目无关，缓存应当跨项目共享。
@@ -53,9 +55,7 @@ class MavenSearchService : Disposable {
     /** 类名索引失效时的降级搜索：新端点找候选 + jar 内容校验。 */
     private val classFallback = ClassFallbackSearch(
         keywordSearch = { query, limit -> stableSource.searchArtifacts(query, limit) },
-        releaseResolver = { coordinates ->
-            runCatching { stableSource.listVersions(coordinates).release }.getOrNull()
-        },
+        releaseResolver = { coordinates -> stableSource.listVersions(coordinates).release },
         verifier = jarVerifier,
     )
 
@@ -97,7 +97,8 @@ class MavenSearchService : Disposable {
             }
             ClassSearchOutcome(matches, degraded = false)
         } catch (e: ClassIndexUnavailableException) {
-            // 索引失效：走独立于索引的 jar 校验路径
+            // 索引失效：走独立于索引的 jar 校验路径。
+            // 降级路径自身的失败不在这里吞掉，交给调用方显示成请求失败。
             val matches = cache.getOrLoad("fallback|cls|$fqcn|$limit") {
                 classFallback.search(fqcn, limit)
             }
@@ -108,15 +109,18 @@ class MavenSearchService : Disposable {
     /**
      * 独立校验：读取 jar 中央目录，确认 [fqcn] 是否真实存在。
      * 不依赖任何搜索索引；[version] 为空时用该 artifact 的 release 版本。
+     *
+     * 返回 `false` 只表示“确认不存在”。网络失败、版本无法确定等情况抛异常，
+     * 由调用方显示为“校验失败”，绝不伪装成“不存在”。
      */
     suspend fun verifyClass(
         coordinates: ArtifactCoordinates,
         version: String?,
         fqcn: String,
     ): Boolean {
-        val resolved = version ?: runCatching {
-            stableSource.listVersions(coordinates).release
-        }.getOrNull() ?: return false
+        val resolved = version
+            ?: stableSource.listVersions(coordinates).release
+            ?: throw JarProbeException("no release version for ${coordinates.id}")
         return jarVerifier.contains(coordinates, resolved, fqcn)
     }
 

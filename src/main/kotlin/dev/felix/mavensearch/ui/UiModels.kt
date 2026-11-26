@@ -13,8 +13,10 @@ internal data class ArtifactRow(
     val relocated: Boolean = false,
     /** 类名反查时用于 jar 校验的版本。 */
     val verifyVersion: String? = null,
-    /** null = 未校验/进行中，true = jar 中确实存在该类。 */
+    /** null = 未校验/进行中，true = jar 中确实存在该类，false = 确认不存在。 */
     val verified: Boolean? = null,
+    /** 校验本身失败（网络错误等），区别于“确认不包含该类”。 */
+    val verifyFailed: Boolean = false,
 )
 
 /** 数据源下拉框的条目。 */

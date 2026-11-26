@@ -49,4 +49,23 @@ class ZipCentralDirectoryTest {
         val bytes = TestJar.create(mapOf("a.txt" to "x"))
         assertNull(ZipCentralDirectory.locate(bytes, 0, totalSize = 10))
     }
+
+    /** B15：中央目录起点必须落在 EOCD 之前，越界的“目录”不能被当成可信结果。 */
+    @Test
+    fun `rejects a central directory that starts inside or after the eocd`() {
+        val bytes = TestJar.create(mapOf("a.txt" to "x"))
+        val tail = bytes.copyOfRange(0, bytes.size)
+        // 把 EOCD 的 cdOffset 改到 EOCD 自身位置之后，模拟损坏/伪造的偏移
+        val eocd = (bytes.size - 22 downTo 0).first { i ->
+            bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4b.toByte() &&
+                bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte()
+        }
+        val tampered = tail.copyOf()
+        val badOffset = eocd + 10L
+        for (i in 0 until 4) {
+            tampered[eocd + 16 + i] = ((badOffset shr (8 * i)) and 0xFF).toByte()
+        }
+
+        assertNull(ZipCentralDirectory.locate(tampered, 0, bytes.size.toLong()))
+    }
 }

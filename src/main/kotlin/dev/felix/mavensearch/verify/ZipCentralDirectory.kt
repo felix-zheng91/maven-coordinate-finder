@@ -40,7 +40,15 @@ object ZipCentralDirectory {
             cdSize = zip64.second
         }
 
-        if (cdSize <= 0 || cdOffset < 0) return null
+        // 真正有意义的校验（cdSize/cdOffset 来自 u32，不可能为负，旧检查形同虚设）：
+        // 1. 中央目录长度必须非零；
+        // 2. 中央目录必须完整落在 EOCD 之前（否则偏移指向的是任意字节，
+        //    containsEntry 会安静地给出错误的 false）；
+        // 3. 不能越过声明的文件大小。
+        if (cdSize <= 0) return null
+        val eocdAbsolute = tailStart + eocd
+        if (cdOffset >= eocdAbsolute) return null
+        if (cdOffset + cdSize > eocdAbsolute) return null
         if (totalSize > 0 && cdOffset + cdSize > totalSize) return null
 
         return Location(cdOffset, cdSize)

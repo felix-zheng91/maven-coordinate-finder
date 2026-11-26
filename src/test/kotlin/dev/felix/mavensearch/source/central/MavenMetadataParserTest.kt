@@ -40,4 +40,27 @@ class MavenMetadataParserTest {
             error.message?.contains("DOCTYPE", ignoreCase = true) == true,
         )
     }
+
+    /** B14：重复的 <version> 不能重复渲染。 */
+    @Test
+    fun `duplicate versions are collapsed`() {
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <metadata>
+              <versioning>
+                <latest>2.0</latest>
+                <release>2.0</release>
+                <versions>
+                  <version>1.0</version>
+                  <version>2.0</version>
+                  <version>1.0</version>
+                </versions>
+              </versioning>
+            </metadata>
+        """.trimIndent()
+
+        val list = MavenMetadataParser.parse(xml, coordinates)
+
+        assertEquals(listOf("2.0", "1.0"), list.versions.map { it.version })
+    }
 }

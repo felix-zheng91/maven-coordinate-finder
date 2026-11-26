@@ -101,6 +101,53 @@ class MavenCentralSourceTest {
         assertTrue(list.versions.first().isRelease)
     }
 
+    /** B5：repo1 抖动时应换等价仓库，而不是整块版本功能不可用。 */
+    @Test
+    fun `version list falls back to an alternative repository`() = runBlocking {
+        val http = FakeHttpFetcher(
+            responses = mapOf("https://repo.maven.apache.org/maven2" to Fixtures.load("guava-metadata.xml")),
+            failingPrefixes = setOf(CentralUrls.REPO1),
+        )
+
+        val list = MavenCentralSource(
+            http = http,
+            primaryEndpoint = CentralUrls.LEGACY_SOLR,
+            fallbackEndpoint = CentralUrls.NEW_SOLR,
+            id = "test",
+            displayName = "Test",
+        ).listVersions(ArtifactCoordinates("com.google.guava", "guava"))
+
+        assertEquals("33.7.2-jre", list.release)
+        assertTrue(http.requested.any { it.startsWith("https://repo.maven.apache.org/maven2") })
+    }
+
+    /** B6：5xx 属于瞬时故障，不能把整条类名反查降级成昂贵的 jar 探测。 */
+    @Test
+    fun `server errors are not treated as an unavailable class index`() {
+        val http = object : HttpFetcher by FakeHttpFetcher(emptyMap()) {
+            override suspend fun get(url: String, accept: String, timeoutMs: Int): HttpResult =
+                HttpResult(503, "")
+        }
+
+        val error = assertThrows(HttpException::class.java) {
+            runBlocking { source(http).searchByClassName("com.foo.Bar", limit = 5) }
+        }
+        assertEquals(503, error.statusCode)
+    }
+
+    /** B6：404/410 才代表索引下线。 */
+    @Test
+    fun `gone endpoints surface as an unavailable class index`() {
+        val http = object : HttpFetcher by FakeHttpFetcher(emptyMap()) {
+            override suspend fun get(url: String, accept: String, timeoutMs: Int): HttpResult =
+                HttpResult(404, "")
+        }
+
+        assertThrows(ClassIndexUnavailableException::class.java) {
+            runBlocking { source(http).searchByClassName("com.foo.Bar", limit = 5) }
+        }
+    }
+
     private class FakeHttpFetcher(
         private val responses: Map<String, String>,
         private val failingPrefixes: Set<String> = emptySet(),

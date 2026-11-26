@@ -31,11 +31,13 @@ object MavenMetadataParser {
             (0 until nodes.length).mapNotNull { index ->
                 nodes.item(index).textContent?.trim()?.takeIf { it.isNotEmpty() }
             }
-        }.orEmpty()
+        }.orEmpty().distinct()
 
         return ArtifactVersionList(
             coordinates = coordinates,
-            // metadata 里是发布顺序（旧 -> 新），界面约定新版本在前
+            // metadata 里是发布顺序（旧 -> 新），界面约定新版本在前。
+            // 只做去重与反序：多分支并行发布（1.x/2.x 交替）时发布顺序本就不是版本序，
+            // 这里不做语义排序，避免把 33.7.2-jre 与 33.7.2-android 之类排错。
             versions = versions.asReversed().map {
                 ArtifactVersion(version = it, isLatest = it == latest, isRelease = it == release)
             },

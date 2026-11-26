@@ -3,6 +3,7 @@ package dev.felix.mavensearch.source.central
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonSyntaxException
 import dev.felix.mavensearch.model.ArtifactCoordinates
 import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ClassMatch
@@ -10,6 +11,10 @@ import dev.felix.mavensearch.model.ClassMatch
 /**
  * Solr 响应的纯函数解析器。刻意用 Gson 树模型 + 手写空值兜底：
  * 对方字段随时可能缺、可能改名，强类型反序列化只会把问题变成异常。
+ *
+ * 但“字段可选”不等于“错误可以忽略”：HTTP 200 时 Solr 也会在顶层返回
+ * `{"error":{"msg":...}}` 或 `responseHeader.status != 0`。这两种情况
+ * 必须抛出 [CentralApiException]，不能退化成空结果。
  */
 object CentralJsonParser {
 
@@ -71,7 +76,36 @@ object CentralJsonParser {
         }
     }
 
-    private fun root(json: String): JsonObject = JsonParser.parseString(json).asJsonObject
+    /**
+     * 解析根对象并先做失败判定。
+     *
+     * - 顶层 `error`（含 msg/code）→ [CentralApiException]
+     * - `responseHeader.status != 0` → [CentralApiException]
+     * - 非 JSON 载荷 → [CentralApiException]（而不是裸的 JsonSyntaxException）
+     */
+    private fun root(json: String): JsonObject {
+        val root = try {
+            JsonParser.parseString(json).asJsonObject
+        } catch (e: JsonSyntaxException) {
+            throw CentralApiException("Malformed search response: ${e.message}", e)
+        } catch (e: IllegalStateException) {
+            throw CentralApiException("Malformed search response: ${e.message}", e)
+        }
+
+        root.objectOrNull("error")?.let { error ->
+            val message = error.stringOrNull("msg")
+                ?: error.get("msg")?.toString()
+                ?: error.toString()
+            throw CentralApiException("Search API error: $message")
+        }
+
+        val status = root.objectOrNull("responseHeader")?.intOrNull("status")
+        if (status != null && status != 0) {
+            throw CentralApiException("Search API returned status $status")
+        }
+
+        return root
+    }
 
     private fun docs(root: JsonObject): JsonArray =
         root.objectOrNull("response")?.arrayOrNull("docs") ?: JsonArray()

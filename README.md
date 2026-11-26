@@ -99,6 +99,10 @@ Maven Central 的 `fc:` 类名索引对大型 artifact 覆盖很差：搜 `com.g
 64KB 定位中央目录，再按需取回中央目录本身，**直接从 jar 内容确认这个 `.class` 存在**。
 这条路径不依赖任何搜索索引，通常只需下载 60-270KB。
 
+校验结论是三态，不会混淆「确认不在 jar 里」与「没能确认」：确认包含显示 **✓**，
+确认不包含显示 **✗ jar 中不存在**，因网络/解析问题没验成功则显示 **⚠ 校验失败**。
+瞬时故障（超时、5xx）不会被当成「该类不存在」，也不会写入缓存。
+
 ### 类名索引不可用时的降级
 
 公开的类名索引只有 `search.maven.org` 的 `fc:` 一个，全量索引文件约 3.3GB，
@@ -145,6 +149,7 @@ src/main/kotlin/dev/felix/mavensearch/
 ./gradlew test
 ```
 
-41 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
-片段生成、数据源回退、缓存、设置序列化往返、jar 中央目录解析与 HTTP Range 校验，
+62 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
+片段生成、数据源回退（端点 + 仓库）、缓存 single-flight、设置序列化往返、
+jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景），
 以及在真实平台环境里构造面板。

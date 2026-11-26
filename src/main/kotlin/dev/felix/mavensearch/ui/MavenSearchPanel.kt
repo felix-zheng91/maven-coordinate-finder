@@ -81,6 +81,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     private var searchJob: Job? = null
     private var versionJob: Job? = null
+    private var verificationJob: Job? = null
 
     /**
      * 世代号是防串台的最后一道保险：Job.cancel() 打断不了已经发出的阻塞式 socket 读，
@@ -107,6 +108,10 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         updateIntentHint()
     }
 
+    /** 供工具窗在窗口可见后聚焦，避免构造期 requestFocus 拿不到焦点。 */
+    val preferredFocusableComponent: JComponent
+        get() = queryField
+
     fun requestFocus() {
         queryField.requestFocusInWindow()
     }
@@ -117,6 +122,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val text = queryField.text.trim()
         val generation = ++searchGeneration
         searchJob?.cancel()
+        verificationJob?.cancel()
 
         if (text.isEmpty()) {
             clearResults()
@@ -144,14 +150,16 @@ class MavenSearchPanel(private val project: Project) : Disposable {
                 val startedAt = System.nanoTime()
                 val outcome = runQuery(text, intent)
                 if (generation != searchGeneration) return@launch
-                setSearching(false)
                 applyOutcome(outcome, (System.nanoTime() - startedAt) / 1_000_000)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation != searchGeneration) return@launch
-                setSearching(false)
                 showError(e)
+            } finally {
+                // 世代号不匹配的早退分支也必须复位，否则复制按钮会一直停留在 disabled；
+                // 但已被新搜索取代的旧请求不能复位后者的忙碌状态。
+                if (generation == searchGeneration) setSearching(false)
             }
         }
     }
@@ -229,22 +237,30 @@ class MavenSearchPanel(private val project: Project) : Disposable {
      */
     private fun launchVerification(fqcn: String, rows: List<ArtifactRow>) {
         val generation = searchGeneration
-        rows.asSequence()
-            .filter { !it.relocated && it.matchedClassName != null }
-            .take(MAX_AUTO_VERIFY)
-            .forEach { row ->
-                uiScope.launch {
-                    val verified = try {
-                        service.verifyClass(row.coordinates, row.verifyVersion, fqcn)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        return@launch
+        // 独立 Job：新一轮搜索开始时取消上一轮，避免旧查询的 jar 探测继续占用连接。
+        verificationJob?.cancel()
+        verificationJob = uiScope.launch {
+            rows.asSequence()
+                .filter { !it.relocated && it.matchedClassName != null }
+                .take(MAX_AUTO_VERIFY)
+                .forEach { row ->
+                    launch {
+                        val verified = try {
+                            service.verifyClass(row.coordinates, row.verifyVersion, fqcn)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 校验没跑成 ≠ 该类不存在：单独标记，让用户能区分
+                            if (generation == searchGeneration) {
+                                markVerificationFailed(row.coordinates)
+                            }
+                            return@launch
+                        }
+                        if (generation != searchGeneration) return@launch
+                        markVerified(row.coordinates, verified)
                     }
-                    if (generation != searchGeneration) return@launch
-                    markVerified(row.coordinates, verified)
                 }
-            }
+        }
     }
 
     private fun markVerified(coordinates: ArtifactCoordinates, verified: Boolean) {
@@ -261,9 +277,25 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         artifactModel.setElementAt(updated, visibleIndex)
     }
 
+    private fun markVerificationFailed(coordinates: ArtifactCoordinates) {
+        val index = lastRows.indexOfFirst { it.coordinates == coordinates }
+        if (index < 0) return
+
+        val updated = lastRows[index].copy(verifyFailed = true)
+        lastRows = lastRows.toMutableList().also { it[index] = updated }
+
+        val visibleIndex = (0 until artifactModel.size).firstOrNull {
+            artifactModel.getElementAt(it).coordinates == coordinates
+        } ?: return
+        artifactModel.setElementAt(updated, visibleIndex)
+    }
+
     private fun renderRows() {
         val selected = artifactList.selectedValue?.coordinates
-        val visible = lastRows.filter { showRelocatedCheck.isSelected || !it.relocated }
+        // 过滤开关只在类名结果里可见。不可见时不参与过滤：
+        // 否则“设置里勾过近似结果”会让隐藏的复选框静默生效，用户无法关闭也无法察觉。
+        val hideRelocated = showRelocatedCheck.isVisible && !showRelocatedCheck.isSelected
+        val visible = lastRows.filter { !(hideRelocated && it.relocated) }
         artifactModel.replaceAll(visible)
 
         val index = visible.indexOfFirst { it.coordinates == selected }

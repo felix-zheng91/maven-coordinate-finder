@@ -12,12 +12,26 @@ object CentralUrls {
 
     const val REPO1 = "https://repo1.maven.org/maven2"
 
+    /**
+     * 制品仓库候选列表，按顺序兜底。
+     *
+     * repo1 偶发抖动或被墙时，版本列表与 jar 校验要能换一个等价仓库继续，
+     * 而不是整块功能不可用。第二个是 Apache 官方别名，内容与 repo1 一致。
+     */
+    val REPOSITORIES: List<String> = listOf(
+        REPO1,
+        "https://repo.maven.apache.org/maven2",
+    )
+
     fun enc(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
     /**
      * 把用户输入转成 Solr 查询串。
      * - `g:a` 形式 → `g:"g" AND a:"a"`
      * - 其余 → 转义后的裸关键词
+     *
+     * 两段都必须先 [escapeLucene] 再拼进引号：否则 `a"b:c` 这类输入会拼出
+     * 引号未闭合的畸形 query，被服务端 400 或语义错乱。
      */
     fun keywordQuery(raw: String): String {
         val text = raw.trim()
@@ -26,14 +40,16 @@ object CentralUrls {
             val groupId = text.substring(0, colon).trim()
             val artifactId = text.substring(colon + 1).trim()
             if (groupId.isNotEmpty() && artifactId.isNotEmpty()) {
-                return "g:\"$groupId\" AND a:\"$artifactId\""
+                return "g:\"${escapeLucene(groupId)}\" AND a:\"${escapeLucene(artifactId)}\""
             }
         }
         return escapeLucene(text)
     }
 
-    fun versionListUrl(coordinates: ArtifactCoordinates): String =
-        "$REPO1/${coordinates.directoryPath}/maven-metadata.xml"
+    fun versionListUrl(
+        coordinates: ArtifactCoordinates,
+        repositoryBase: String = REPO1,
+    ): String = "$repositoryBase/${coordinates.directoryPath}/maven-metadata.xml"
 
     /**
      * Lucene 保留字符必须转义，否则用户输入 `spring:boot` 之类会直接 400。
@@ -47,4 +63,9 @@ object CentralUrls {
             append(ch)
         }
     }
+
+    /** artifact/jar 的下载地址，按仓库候选列表兜底时需要逐个拼。 */
+    fun jarUrl(coordinates: ArtifactCoordinates, version: String, repositoryBase: String = REPO1): String =
+        "$repositoryBase/${coordinates.directoryPath}/$version/" +
+            "${coordinates.artifactId}-$version.jar"
 }

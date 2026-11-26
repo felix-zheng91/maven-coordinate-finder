@@ -4,6 +4,7 @@ import dev.felix.mavensearch.Fixtures
 import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ClassMatch
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,5 +61,39 @@ class CentralJsonParserTest {
             emptyList<ArtifactSearchResult>(),
             CentralJsonParser.parseArtifactSearch("""{"response":{}}"""),
         )
+    }
+
+    /** B4：HTTP 200 但响应体报告错误的场景不能被解析成空列表。 */
+    @Test
+    fun `top level error object fails loudly`() {
+        val json = """{"responseHeader":{"status":400},"error":{"msg":"Invalid query","code":400}}"""
+        assertThrows(CentralApiException::class.java) {
+            CentralJsonParser.parseArtifactSearch(json)
+        }
+    }
+
+    /** B4：responseHeader.status != 0 也算失败。 */
+    @Test
+    fun `non zero response status fails loudly`() {
+        val json = """{"responseHeader":{"status":500},"response":{"numFound":0,"docs":[]}}"""
+        assertThrows(CentralApiException::class.java) {
+            CentralJsonParser.parseArtifactSearch(json)
+        }
+    }
+
+    @Test
+    fun `class search rejects error payloads too`() {
+        val json = """{"error":{"msg":"index unavailable"}}"""
+        assertThrows(CentralApiException::class.java) {
+            CentralJsonParser.parseClassSearch(json, "com.foo.Bar")
+        }
+    }
+
+    /** B4 延伸：非 JSON 载荷要变成可读的 API 异常，而不是裸解析异常。 */
+    @Test
+    fun `non json payload fails as an api error`() {
+        assertThrows(CentralApiException::class.java) {
+            CentralJsonParser.parseArtifactSearch("<html>gateway timeout</html>")
+        }
     }
 }
