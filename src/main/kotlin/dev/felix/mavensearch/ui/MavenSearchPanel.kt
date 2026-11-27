@@ -123,10 +123,6 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     val preferredFocusableComponent: JComponent
         get() = queryField
 
-    fun requestFocus() {
-        queryField.requestFocusInWindow()
-    }
-
     // ---------------------------------------------------------------- 搜索
 
     private fun scheduleSearch(immediate: Boolean) {
@@ -544,23 +540,17 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         }
     }
 
+    /**
+     * 清空版本区。
+     *
+     * 这里只允许做“复位”，不允许安装监听器：本方法在每次清空搜索框、
+     * 每次取消选中时都会执行，安装监听器会随使用次数线性累积。
+     */
     private fun clearVersions() {
         ++versionGeneration
         versionJob?.cancel()
         allVersions = emptyList()
         versionModel.removeAll()
-        versionFilterField.emptyText.text = MavenSearchBundle.message("version.filter.placeholder")
-        releasesOnlyCheck.text = MavenSearchBundle.message("version.filter.releaseOnly")
-        versionFilterField.document.addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(e: DocumentEvent) = renderVersions()
-            override fun removeUpdate(e: DocumentEvent) = renderVersions()
-            override fun changedUpdate(e: DocumentEvent) = renderVersions()
-        })
-        releasesOnlyCheck.addActionListener { renderVersions() }
-
-        sortVersionsCheck.text = MavenSearchBundle.message("version.sort")
-        sortVersionsCheck.addActionListener { renderVersions() }
-
         versionHeader.text = MavenSearchBundle.message("version.header.empty")
         updateCopyButton()
     }
@@ -671,6 +661,19 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         statusLabel.foreground = JBColor.GRAY
         intentLabel.foreground = JBColor.GRAY
 
+        // 版本区控件与监听器只在这里安装一次；clearVersions() 每次选中变化都会跑，
+        // 放那里会导致监听器随使用次数累积，每按一个键触发 N 次全量渲染。
+        versionFilterField.emptyText.text = MavenSearchBundle.message("version.filter.placeholder")
+        versionFilterField.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent) = renderVersions()
+            override fun removeUpdate(e: DocumentEvent) = renderVersions()
+            override fun changedUpdate(e: DocumentEvent) = renderVersions()
+        })
+        releasesOnlyCheck.text = MavenSearchBundle.message("version.filter.releaseOnly")
+        releasesOnlyCheck.addActionListener { renderVersions() }
+        sortVersionsCheck.text = MavenSearchBundle.message("version.sort")
+        sortVersionsCheck.addActionListener { renderVersions() }
+
         showRelocatedCheck.text = MavenSearchBundle.message("checkbox.show.relocated")
         showRelocatedCheck.isSelected = settings.showRelocatedClassMatches
         showRelocatedCheck.isVisible = false
@@ -706,21 +709,30 @@ class MavenSearchPanel(private val project: Project) : Disposable {
      */
     private fun applySourceCapabilities(item: SourceItem) {
         val capabilities = item.capabilities
-        val supported = SearchMode.entries.filter { mode ->
-            when (mode) {
-                SearchMode.CLASS -> SourceCapability.CLASS_SEARCH in capabilities
-                else -> SourceCapability.KEYWORD_SEARCH in capabilities
+        // removeAllItems/addItem 会逐个触发已安装的 ActionListener，
+        // 每次都会 scheduleSearch(immediate=true)。重建期间先摘掉监听，
+        // 由调用方在重建后决定是否真的需要搜索。
+        val listeners = modeCombo.actionListeners
+        listeners.forEach { modeCombo.removeActionListener(it) }
+        try {
+            val supported = SearchMode.entries.filter { mode ->
+                when (mode) {
+                    SearchMode.CLASS -> SourceCapability.CLASS_SEARCH in capabilities
+                    else -> SourceCapability.KEYWORD_SEARCH in capabilities
+                }
             }
+            val previous = modeCombo.selectedItem as? SearchMode
+            modeCombo.removeAllItems()
+            supported.forEach { modeCombo.addItem(it) }
+            modeCombo.selectedItem = when {
+                previous != null && previous in supported -> previous
+                SearchMode.AUTO in supported -> SearchMode.AUTO
+                else -> supported.firstOrNull()
+            }
+            modeCombo.isEnabled = supported.size > 1
+        } finally {
+            listeners.forEach { modeCombo.addActionListener(it) }
         }
-        val previous = modeCombo.selectedItem as? SearchMode
-        modeCombo.removeAllItems()
-        supported.forEach { modeCombo.addItem(it) }
-        modeCombo.selectedItem = when {
-            previous != null && previous in supported -> previous
-            SearchMode.AUTO in supported -> SearchMode.AUTO
-            else -> supported.firstOrNull()
-        }
-        modeCombo.isEnabled = supported.size > 1
     }
 
     private fun installListeners() {

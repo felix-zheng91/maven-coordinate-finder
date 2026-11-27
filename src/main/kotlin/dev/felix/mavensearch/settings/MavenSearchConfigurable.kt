@@ -72,12 +72,21 @@ class MavenSearchConfigurable : Configurable {
             timeoutSpinner?.value != state.requestTimeoutMs ||
             debounceSpinner?.value != state.debounceMs ||
             relocatedCheck?.isSelected != state.showRelocatedClassMatches ||
-            (repositoryField?.text.orEmpty().trim().ifEmpty { CentralUrls.REPO1 }) != state.repositoryBase
+            normalizedRepository() != state.repositoryBase
     }
+
+    /**
+     * 输入框里的仓库地址规范化。
+     *
+     * isModified 与 apply 必须用同一套规则，否则填 `https://x/maven2/` 点 Apply 之后
+     * 页面仍然显示「已修改」——apply 存的是去尾斜杠的值，isModified 却在比原值。
+     */
+    private fun normalizedRepository(): String =
+        repositoryField?.text.orEmpty().trim().trimEnd('/').ifEmpty { CentralUrls.REPO1 }
 
     override fun apply() {
         val state = MavenSearchSettings.getInstance().state
-        val repo = repositoryField?.text.orEmpty().trim().ifEmpty { CentralUrls.REPO1 }
+        val repo = normalizedRepository()
         // 仓库地址必须是 http(s) 绝对地址，否则请求会在运行期才失败
         if (!repo.startsWith("https://") && !repo.startsWith("http://")) {
             throw ConfigurationException(
@@ -88,7 +97,7 @@ class MavenSearchConfigurable : Configurable {
         state.requestTimeoutMs = timeoutSpinner?.value as? Int ?: state.requestTimeoutMs
         state.debounceMs = debounceSpinner?.value as? Int ?: state.debounceMs
         state.showRelocatedClassMatches = relocatedCheck?.isSelected ?: false
-        state.repositoryBase = repo.trimEnd('/')
+        state.repositoryBase = repo
         // 仓库/每页条数变了以后旧缓存不再可信；也是用户“刷新”的入口
         MavenSearchService.getInstance().clearCache()
     }

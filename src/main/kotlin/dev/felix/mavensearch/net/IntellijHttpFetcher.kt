@@ -51,7 +51,14 @@ class IntellijHttpFetcher : HttpFetcher {
                     .connect { request ->
                         val connection = request.connection as HttpURLConnection
                         val code = connection.responseCode
-                        val bytes = if (code in 200..299) request.inputStream.use { it.readBytes() } else ByteArray(0)
+                        // 服务器忽略 Range 时会返回整个文件。大 jar 有几十 MB，
+                        // 4 路并发全量读会把内存和带宽打满，因此按上限截断：
+                        // 截断后的载荷不够定位中央目录，会走“无法确认”而不是误判。
+                        val bytes = if (code in 200..299) {
+                            request.inputStream.use { it.readAtMost(MAX_RESPONSE_BYTES) }
+                        } else {
+                            ByteArray(0)
+                        }
                         toBinaryRange(code, bytes, connection.getHeaderField("Content-Range"))
                     }
             } catch (e: IOException) {
@@ -73,6 +80,23 @@ class IntellijHttpFetcher : HttpFetcher {
     }
 
     internal companion object {
+        /** 单次二进制响应的读取上限（16 MiB）：远超尾窗与中央目录所需，又能挡住整 jar 读入。 */
+        const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+        /** 最多读 [limit] 字节；流提前结束则返回实际读到的内容。 */
+        fun java.io.InputStream.readAtMost(limit: Int): ByteArray {
+            val buffer = java.io.ByteArrayOutputStream(minOf(limit, 64 * 1024))
+            val chunk = ByteArray(8 * 1024)
+            var remaining = limit
+            while (remaining > 0) {
+                val read = read(chunk, 0, minOf(chunk.size, remaining))
+                if (read < 0) break
+                buffer.write(chunk, 0, read)
+                remaining -= read
+            }
+            return buffer.toByteArray()
+        }
+
         /**
          * 解析 `bytes 100-199/1234`，返回 (起始偏移, 总大小)。
          *

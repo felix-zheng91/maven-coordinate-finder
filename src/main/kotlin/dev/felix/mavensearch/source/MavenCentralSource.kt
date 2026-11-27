@@ -148,14 +148,17 @@ class MavenCentralSource(
     }
 
     /**
-     * 版本列表：repo1 抖动时按候选仓库链顺序换等价仓库。
+     * 版本列表：按候选仓库链顺序尝试。
      *
-     * 只对“端点不可用”类错误换仓库；4xx（该坐标确实没有 metadata）直接上抛，
-     * 避免把 404 变成 N 次无意义请求。
+     * 404 也要换仓库：私有 Nexus 未代理某个 artifact、镜像尚未同步时都会 404，
+     * 此时官方仓库往往仍有 metadata。只有**每个**仓库都明确说没有，才是真的没有。
+     *
+     * 其他 4xx（如 403）表示服务端听懂了但拒绝，换仓库不会变好，直接上抛。
      */
     private suspend fun fetchWithRepoFallback(urlFor: (String) -> String): String {
         val repositories = repositoriesProvider()
         var lastError: HttpException? = null
+        var sawDefinitiveMiss = false
         for ((index, base) in repositories.withIndex()) {
             try {
                 return withRetry {
@@ -164,10 +167,13 @@ class MavenCentralSource(
                 }
             } catch (e: HttpException) {
                 lastError = e
-                if (!isEndpointUnavailable(e)) throw e
+                val missing = e.statusCode == 404 || e.statusCode == 410
+                if (!missing && !isEndpointUnavailable(e)) throw e
+                if (missing) sawDefinitiveMiss = true
                 if (index < repositories.lastIndex) delay(150)
             }
         }
+        if (sawDefinitiveMiss) throw lastError ?: HttpException("metadata not found")
         throw lastError ?: HttpException("no repository available")
     }
 

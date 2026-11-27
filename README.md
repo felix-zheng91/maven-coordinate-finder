@@ -75,7 +75,7 @@ mise use java@temurin-25.0.4+101.0.LTS
 | 每页结果数 | 关键词搜索一次取回的条数（配合「加载更多」继续翻页） |
 | 请求超时 | 单次请求的超时毫秒数 |
 | 搜索防抖 | 输入停止多久后触发搜索 |
-| 首选仓库地址 | 私有 Nexus / 镜像，留空使用官方仓库；失败仍回退官方仓库 |
+| 首选仓库地址 | 私有 Nexus / 镜像，留空使用官方仓库。首选仓库返回 404（未代理该 artifact）或发生故障时都会继续尝试官方仓库 |
 | 显示近似结果 | 类名反查时是否展示 shade/relocate 的副本 |
 
 缓存是内存态（TTL 5 分钟，IDE 重启即清空）。刚发布的版本可能被它挡住：
@@ -172,7 +172,7 @@ src/main/kotlin/dev/felix/mavensearch/
 ./gradlew test
 ```
 
-84 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
+100 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
 片段生成、数据源回退（端点 + 仓库）、缓存 single-flight、设置序列化往返、
 jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景与 Content-Range 解析）、
 打包类型语义、版本排序、坐标意图，以及在真实平台环境里构造面板与设置界面。

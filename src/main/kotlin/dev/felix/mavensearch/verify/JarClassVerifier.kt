@@ -51,6 +51,9 @@ class JarClassVerifier(
      */
     private val permits = Semaphore(maxParallelProbes)
 
+    /** 清空校验结论缓存。缓存里的条目有 TTL，但用户需要一个立即失效的入口。 */
+    fun clearCache() = cache.clear()
+
     override suspend fun contains(
         coordinates: ArtifactCoordinates,
         version: String,
@@ -99,8 +102,18 @@ class JarClassVerifier(
     }
 
     /**
-     * 逐个仓库重试：只有“端点不可用”类故障才换仓库；
-     * 一旦某个仓库给出确定答案（存在 / 不存在），立刻返回。
+     * 逐个仓库尝试。
+     *
+     * 三种落空必须分开：
+     * - [MissingArtifactException]：**这个仓库**确实没有该文件（404/410/416）。
+     *   私有 Nexus 未代理某 artifact 时很常见，继续问下一个仓库。
+     * - [JarProbeException]：这个仓库返回了内容但解释不了（非 ZIP、中央目录取不到）。
+     *   这是**这个仓库**的问题，同样要继续问下一个。
+     * - [HttpException]：网络/5xx 故障。继续换仓库，但它意味着「没能确认」。
+     *
+     * 结论规则：只有**每个**仓库都明确说“没有”时才返回空集（判定不存在）；
+     * 只要有一个仓库属于「没能确认」，就必须抛异常——否则一次网络抖动
+     * 会重新变成「该类不存在」，正是要修的 B1。
      */
     private suspend fun probeWithRepoFallback(
         coordinates: ArtifactCoordinates,
@@ -108,22 +121,38 @@ class JarClassVerifier(
         extension: String,
     ): Set<String> {
         val candidates = repositories()
-        var lastError: HttpException? = null
+        var lastError: Exception? = null
+        var missingRepositories = 0
+        var unconfirmedRepositories = 0
         for ((index, base) in candidates.withIndex()) {
             val url = CentralUrls.archiveUrl(coordinates, version, extension, base)
             try {
                 return permits.withPermit { probe(url) }
+            } catch (e: MissingArtifactException) {
+                // 这个仓库确实没有；继续问下一个
+                missingRepositories++
+                if (index < candidates.lastIndex) delay(RETRY_DELAY_MS)
+            } catch (e: JarProbeException) {
+                // 该仓库的载荷不可解释；换下一个仓库再试
+                lastError = e
+                unconfirmedRepositories++
+                if (index < candidates.lastIndex) delay(RETRY_DELAY_MS)
             } catch (e: HttpException) {
                 lastError = e
+                unconfirmedRepositories++
                 if (index < candidates.lastIndex) delay(RETRY_DELAY_MS)
             }
         }
+
+        // 全部仓库都明确“没有” → 确定不存在
+        if (unconfirmedRepositories == 0 && missingRepositories > 0) return emptySet()
         throw lastError ?: HttpException("no repository available")
     }
 
     private suspend fun probe(url: String): Set<String> {
         val tail = http.getSuffix(url, TAIL_BYTES, timeoutMs())
-        if (!hasUsablePayload(tail.statusCode)) return emptySet()
+        // 404/410/416 会抛 MissingArtifactException，其余非 2xx 抛 HttpException
+        hasUsablePayload(tail.statusCode)
 
         val location = ZipCentralDirectory.locate(tail.bytes, tail.startOffset, tail.totalSize)
             ?: throw JarProbeException("no ZIP central directory in $url")
@@ -152,7 +181,10 @@ class JarClassVerifier(
             location.offset + location.size - 1,
             timeoutMs(),
         )
-        if (!hasUsablePayload(range.statusCode)) return ByteArray(0)
+        // 注意：这里不能“吞掉 404 返回空字节”。空中央目录会让 containsEntry 给出
+        // false，从而把「这个仓库取不到中央目录」误报成「该类不存在」。
+        // 抛出去让仓库链去试下一个仓库，最坏情况也是“无法确认”。
+        hasUsablePayload(range.statusCode)
 
         sliceAt(range.bytes, range.startOffset, location.offset, location.size)?.let { return it }
 
@@ -166,12 +198,14 @@ class JarClassVerifier(
      * 状态码分类。
      *
      * - 2xx：拿到可用载荷，返回 true
-     * - 404 / 410 / 416：jar 确定不存在，返回 false
-     * - 其余：抛异常。瞬时故障不能被固化成“该类不存在”
+     * - 404 / 410 / 416：**这个仓库**没有该文件 → 抛 [MissingArtifactException]，
+     *   由调用方决定是否换仓库（不能直接判「该类不存在」）
+     * - 其余：抛 [HttpException]，瞬时故障不能被固化成“该类不存在”
      */
     private fun hasUsablePayload(statusCode: Int): Boolean = when {
         statusCode in 200..299 -> true
-        statusCode == 404 || statusCode == 410 || statusCode == 416 -> false
+        statusCode == 404 || statusCode == 410 || statusCode == 416 ->
+            throw MissingArtifactException("HTTP $statusCode for archive", statusCode)
         else -> throw HttpException("HTTP $statusCode while reading jar", statusCode)
     }
 

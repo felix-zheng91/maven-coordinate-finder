@@ -28,6 +28,10 @@ jobs:
       - name: Verify plugin configuration
         run: ./gradlew verifyPluginProjectConfiguration --console=plain
 
+      # README 要求的发布前检查；它需要下载 IDE 发行包，因此单独一步便于区分失败原因
+      - name: Verify plugin compatibility
+        run: ./gradlew verifyPlugin --console=plain
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4

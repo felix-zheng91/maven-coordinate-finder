@@ -83,7 +83,19 @@ class MavenSearchService(
         keywordSearch = { query, limit -> stableSource.searchArtifacts(query, limit) },
         // 走带缓存的 listVersions，而不是直连数据源：metadata 只拉一次，
         // 降级路径里 20 个候选不会各拉一次。
-        releaseResolver = { coordinates -> listVersions(coordinates).release },
+        //
+        // 单个候选拿不到 metadata（404/网络问题）只说明**这个候选**无法用 release
+        // 校验，不该中止整次降级搜索——返回 null 让该候选被跳过即可。
+        // 网络级故障仍会向上抛，由调用方显示为请求失败。
+        releaseResolver = { coordinates ->
+            try {
+                listVersions(coordinates).release
+            } catch (e: ClassIndexUnavailableException) {
+                throw e
+            } catch (e: dev.felix.mavensearch.net.HttpException) {
+                null
+            }
+        },
         verifier = jarVerifier,
     )
 
@@ -163,7 +175,11 @@ class MavenSearchService(
      * 刚发布的 artifact 在 TTL（默认 5 分钟）内查不到，用户需要一条自救路径；
      * 之前 invalidateSource 全仓库无调用，等于缓存只能等过期。
      */
-    fun clearCache() = cache.clear()
+    fun clearCache() {
+        cache.clear()
+        // 校验结论有独立的 10 分钟缓存；只清搜索缓存的话「刷新」清不掉 ✓/✗
+        jarVerifier.clearCache()
+    }
 
     override fun dispose() = Unit
 
