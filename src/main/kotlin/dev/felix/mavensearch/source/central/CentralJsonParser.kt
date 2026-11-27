@@ -64,6 +64,7 @@ object CentralJsonParser {
             val names: List<String>,
             val version: String?,
             val timestamp: Long,
+            val packaging: String?,
         )
 
         val hits = docs(root).mapNotNull { element ->
@@ -80,6 +81,7 @@ object CentralJsonParser {
                 names = names,
                 version = obj.stringOrNull("v"),
                 timestamp = obj.longOrNull("timestamp") ?: 0L,
+                packaging = obj.stringOrNull("p"),
             )
         }
 
@@ -90,6 +92,7 @@ object CentralJsonParser {
                 matchedClassNames = group.flatMap { it.names }.distinct(),
                 confidence = if (isExact) ClassMatch.Confidence.EXACT else ClassMatch.Confidence.RELOCATED,
                 matchedVersion = group.maxByOrNull { it.timestamp }?.version,
+                packaging = group.mapNotNull { it.packaging }.firstOrNull(),
             )
         }
     }

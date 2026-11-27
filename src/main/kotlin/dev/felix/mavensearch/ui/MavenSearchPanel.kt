@@ -17,6 +17,7 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
 import dev.felix.mavensearch.i18n.MavenSearchBundle
 import dev.felix.mavensearch.model.ArtifactCoordinates
+import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ArtifactVersion
 import dev.felix.mavensearch.model.ClassMatch
 import dev.felix.mavensearch.model.DependencyFormat
@@ -24,6 +25,7 @@ import dev.felix.mavensearch.search.QueryClassifier
 import dev.felix.mavensearch.search.QueryIntent
 import dev.felix.mavensearch.search.SearchMode
 import dev.felix.mavensearch.service.MavenSearchService
+import dev.felix.mavensearch.source.SourceCapability
 import dev.felix.mavensearch.settings.MavenSearchSettings
 import dev.felix.mavensearch.snippet.DependencySnippetBuilder
 import kotlinx.coroutines.CancellationException
@@ -75,9 +77,12 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private val statusLabel = JBLabel()
     private val versionFilterField = JBTextField()
     private val releasesOnlyCheck = JCheckBox()
+    private val sortVersionsCheck = JCheckBox()
     private val formatCombo = ComboBox<DependencyFormat>()
     private val showRelocatedCheck = JCheckBox()
     private val copyButton = JButton()
+    private val loadMoreButton = JButton()
+    private val refreshButton = JButton()
 
     private val splitter = OnePixelSplitter(true, "MavenSearch.splitter", 0.55f)
 
@@ -93,6 +98,9 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private var versionGeneration = 0L
 
     private var lastRows: List<ArtifactRow> = emptyList()
+    /** 关键词搜索已取回的条数与索引报告的总数，用于“加载更多”。 */
+    private var keywordQuery: String? = null
+    private var keywordTotal: Int? = null
     private var allVersions: List<ArtifactVersion> = emptyList()
     private var persistentStatus: String = ""
     private var initializing = true
@@ -170,10 +178,26 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private fun resolveIntent(text: String, mode: SearchMode): QueryIntent = when (mode) {
         SearchMode.KEYWORD -> QueryIntent.Keyword(text)
         SearchMode.CLASS -> QueryIntent.ClassName(text)
+        SearchMode.COORDINATES ->
+            QueryClassifier.coordinatesOrNull(text)?.let { QueryIntent.Coordinates(it) }
+                ?: QueryIntent.Keyword(text)
         SearchMode.AUTO -> QueryClassifier.classify(text)
     }
 
     private suspend fun runQuery(text: String, intent: QueryIntent): QueryOutcome = when (intent) {
+        is QueryIntent.Coordinates -> {
+            // 明确按坐标搜索：拼成 g:a 字段查询，交给数据源，不再当普通关键词
+            val results = service.searchArtifacts(intent.value.id, settings.pageSize)
+            QueryOutcome(
+                rows = results.docs.map { it.toKeywordRow() },
+                exactCount = results.docs.size,
+                relocatedCount = 0,
+                kind = OutcomeKind.KEYWORD,
+                totalFound = results.totalFound,
+                query = intent.value.id,
+            )
+        }
+
         is QueryIntent.ClassName -> {
             val outcome = service.searchByClassName(intent.fqcn, settings.pageSize)
             val exact = outcome.matches.filter { it.confidence == ClassMatch.Confidence.EXACT }
@@ -190,27 +214,34 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
         else -> {
             val page = service.searchArtifacts(text, settings.pageSize)
-            val results = page.docs
             QueryOutcome(
-                // 不展示搜索索引里的 latestVersion：它可能滞后数月（实测 guava 差 2 个版本），
-                // 真正的版本信息以选中后加载的 maven-metadata.xml 为准。
-                rows = results.map { result ->
-                    val count = result.versionCount ?: 0
-                    ArtifactRow(
-                        coordinates = result.coordinates,
-                        hint = if (count > 0) {
-                            MavenSearchBundle.message("artifact.versionCount", count)
-                        } else {
-                            null
-                        },
-                    )
-                },
-                exactCount = results.size,
+                rows = page.docs.map { it.toKeywordRow() },
+                exactCount = page.docs.size,
                 relocatedCount = 0,
                 kind = OutcomeKind.KEYWORD,
                 totalFound = page.totalFound,
+                query = text,
             )
         }
+    }
+
+    /**
+     * 关键词结果转行。
+     *
+     * 不展示搜索索引里的 latestVersion：它可能滞后数月（实测 guava 差 2 个版本），
+     * 真正的版本信息以选中后加载的 maven-metadata.xml 为准。
+     */
+    private fun ArtifactSearchResult.toKeywordRow(): ArtifactRow {
+        val count = versionCount ?: 0
+        return ArtifactRow(
+            coordinates = coordinates,
+            hint = if (count > 0) {
+                MavenSearchBundle.message("artifact.versionCount", count)
+            } else {
+                null
+            },
+            packaging = packaging,
+        )
     }
 
     private fun ClassMatch.toRow(): ArtifactRow = ArtifactRow(
@@ -218,10 +249,15 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         matchedClassName = matchedClassNames.firstOrNull(),
         relocated = confidence == ClassMatch.Confidence.RELOCATED,
         verifyVersion = matchedVersion,
+        packaging = packaging,
     )
 
     private fun applyOutcome(outcome: QueryOutcome, elapsedMs: Long) {
         lastRows = outcome.rows
+        // 只有关键词结果支持继续翻页；类名结果由索引一次给定
+        keywordQuery = if (outcome.kind == OutcomeKind.KEYWORD) outcome.query else null
+        keywordTotal = if (outcome.kind == OutcomeKind.KEYWORD) outcome.totalFound else null
+        updateLoadMoreButton()
 
         showRelocatedCheck.isVisible =
             outcome.kind == OutcomeKind.CLASS && outcome.relocatedCount > 0
@@ -245,13 +281,20 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         // 独立 Job：新一轮搜索开始时取消上一轮，避免旧查询的 jar 探测继续占用连接。
         verificationJob?.cancel()
         verificationJob = uiScope.launch {
-            rows.asSequence()
-                .filter { !it.relocated && it.matchedClassName != null }
+            val verifiable = rows.filter { !it.relocated && it.matchedClassName != null }
+            // 超出上限的行必须显式标成“未校验”，否则用户会把「没有 ✓」读成「不存在」
+            verifiable.drop(MAX_AUTO_VERIFY).forEach { markVerificationSkipped(it.coordinates) }
+            verifiable
                 .take(MAX_AUTO_VERIFY)
                 .forEach { row ->
                     launch {
                         val verified = try {
-                            service.verifyClass(row.coordinates, row.verifyVersion, fqcn)
+                            service.verifyClass(
+                                row.coordinates,
+                                row.verifyVersion,
+                                fqcn,
+                                row.packaging,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -276,6 +319,19 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         lastRows = lastRows.toMutableList().also { it[index] = updated }
 
         // 只替换模型元素，不重建模型：避免触发选中事件导致版本列表重复加载
+        val visibleIndex = (0 until artifactModel.size).firstOrNull {
+            artifactModel.getElementAt(it).coordinates == coordinates
+        } ?: return
+        artifactModel.setElementAt(updated, visibleIndex)
+    }
+
+    private fun markVerificationSkipped(coordinates: ArtifactCoordinates) {
+        val index = lastRows.indexOfFirst { it.coordinates == coordinates }
+        if (index < 0) return
+
+        val updated = lastRows[index].copy(verifySkipped = true)
+        lastRows = lastRows.toMutableList().also { it[index] = updated }
+
         val visibleIndex = (0 until artifactModel.size).firstOrNull {
             artifactModel.getElementAt(it).coordinates == coordinates
         } ?: return
@@ -356,6 +412,73 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         }
     }
 
+    /**
+     * 清空缓存并重跑当前搜索。
+     *
+     * 缓存 TTL 之前是硬编码且没有任何手动入口：刚发布的版本在 5 分钟内查不到，
+     * 用户只能重启 IDE。这是那条自救路径。
+     */
+    private fun refreshResults() {
+        service.clearCache()
+        val text = queryField.text.trim()
+        if (text.isEmpty()) {
+            flashStatus(MavenSearchBundle.message("status.cacheCleared"))
+            return
+        }
+        flashStatus(MavenSearchBundle.message("status.cacheCleared"))
+        scheduleSearch(immediate = true)
+    }
+
+    /** 还有未取回的命中时才显示“加载更多”。 */
+    private fun updateLoadMoreButton() {
+        val total = keywordTotal
+        val query = keywordQuery
+        loadMoreButton.isVisible = total != null && query != null && lastRows.size < total
+        loadMoreButton.isEnabled = loadMoreButton.isVisible
+    }
+
+    /**
+     * 追加下一页。
+     *
+     * offset 之前只有接口支持、UI 永远只取第一页；现在按已取回条数继续请求，
+     * 并把结果追加到现有列表（去重，避免索引分页漂移造成重复行）。
+     */
+    private fun loadMoreResults() {
+        val query = keywordQuery ?: return
+        val already = lastRows.size
+        loadMoreButton.isEnabled = false
+        persistentStatus = MavenSearchBundle.message("status.loadingMore")
+        restoreStatus()
+
+        uiScope.launch {
+            val page = try {
+                service.searchArtifacts(query, settings.pageSize, offset = already)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showError(e)
+                updateLoadMoreButton()
+                return@launch
+            }
+
+            val known = lastRows.map { it.coordinates }.toSet()
+            val appended = page.docs
+                .filter { it.coordinates !in known }
+                .map { it.toKeywordRow() }
+            lastRows = lastRows + appended
+            keywordTotal = page.totalFound ?: keywordTotal
+            renderRows()
+            persistentStatus = MavenSearchBundle.message(
+                "status.found.paged",
+                lastRows.size,
+                keywordTotal ?: lastRows.size,
+                0,
+            )
+            restoreStatus()
+            updateLoadMoreButton()
+        }
+    }
+
     private fun setSearching(busy: Boolean) {
         if (busy) {
             persistentStatus = MavenSearchBundle.message("status.searching")
@@ -369,9 +492,16 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     /** O4：160 条版本平铺不好找，按输入串过滤，并可只看 release。 */
     private fun renderVersions() {
         val needle = versionFilterField.text.trim()
-        val visible = allVersions.filter { version ->
+        val filtered = allVersions.filter { version ->
             (needle.isEmpty() || version.version.contains(needle, ignoreCase = true)) &&
                 (!releasesOnlyCheck.isSelected || version.isRelease)
+        }
+        // 排序只在用户明确要求时做：metadata 的发布顺序在多分支并行发布时
+        // 本就不是版本序，但强行排序也可能把 33.7.2-jre / 33.7.2-android 排错。
+        val visible = if (sortVersionsCheck.isSelected) {
+            filtered.sortedWith(VersionOrdering)
+        } else {
+            filtered
         }
         val previous = versionList.selectedValue?.version
         versionModel.replaceAll(visible)
@@ -428,12 +558,18 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         })
         releasesOnlyCheck.addActionListener { renderVersions() }
 
+        sortVersionsCheck.text = MavenSearchBundle.message("version.sort")
+        sortVersionsCheck.addActionListener { renderVersions() }
+
         versionHeader.text = MavenSearchBundle.message("version.header.empty")
         updateCopyButton()
     }
 
     private fun clearResults() {
         lastRows = emptyList()
+        keywordQuery = null
+        keywordTotal = null
+        updateLoadMoreButton()
         showRelocatedCheck.isVisible = false
         artifactModel.removeAll()
         clearVersions()
@@ -541,6 +677,14 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
         copyButton.text = MavenSearchBundle.message("button.copy")
         copyButton.isEnabled = false
+
+        loadMoreButton.text = MavenSearchBundle.message("button.loadMore")
+        loadMoreButton.isVisible = false
+        loadMoreButton.addActionListener { loadMoreResults() }
+
+        refreshButton.text = MavenSearchBundle.message("button.refresh")
+        refreshButton.toolTipText = MavenSearchBundle.message("button.refresh.tooltip")
+        refreshButton.addActionListener { refreshResults() }
     }
 
     private fun loadSources() {
@@ -551,6 +695,32 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val index = sources.indexOfFirst { it.id == settings.sourceId }.coerceAtLeast(0)
         sourceCombo.selectedIndex = index
         settings.sourceId = sources[index].id
+        applySourceCapabilities(sources[index].let { SourceItem(it) })
+    }
+
+    /**
+     * 按数据源能力启用/禁用搜索模式。
+     *
+     * [dev.felix.mavensearch.source.SourceCapability] 的约定是“UI 据此禁用不支持的模式”，
+     * 之前 UI 从不读取，新增不支持类名反查的数据源会在运行期抛 IllegalStateException。
+     */
+    private fun applySourceCapabilities(item: SourceItem) {
+        val capabilities = item.capabilities
+        val supported = SearchMode.entries.filter { mode ->
+            when (mode) {
+                SearchMode.CLASS -> SourceCapability.CLASS_SEARCH in capabilities
+                else -> SourceCapability.KEYWORD_SEARCH in capabilities
+            }
+        }
+        val previous = modeCombo.selectedItem as? SearchMode
+        modeCombo.removeAllItems()
+        supported.forEach { modeCombo.addItem(it) }
+        modeCombo.selectedItem = when {
+            previous != null && previous in supported -> previous
+            SearchMode.AUTO in supported -> SearchMode.AUTO
+            else -> supported.firstOrNull()
+        }
+        modeCombo.isEnabled = supported.size > 1
     }
 
     private fun installListeners() {
@@ -564,6 +734,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             if (initializing) return@addActionListener
             val item = sourceCombo.selectedItem as? SourceItem ?: return@addActionListener
             settings.sourceId = item.source.id
+            // 能力声明决定哪些模式可用：不再等到 searchByClassName 里 check() 才炸
+            applySourceCapabilities(item)
             scheduleSearch(immediate = true)
         }
 
@@ -632,8 +804,14 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             mode == SearchMode.CLASS && !text.contains('.') ->
                 MavenSearchBundle.message("intent.class.needs.fqcn")
 
+            mode == SearchMode.COORDINATES && QueryClassifier.coordinatesOrNull(text) == null ->
+                MavenSearchBundle.message("intent.coordinates.invalid")
+
             effective is QueryIntent.ClassName ->
                 MavenSearchBundle.message("intent.class", effective.fqcn)
+
+            effective is QueryIntent.Coordinates ->
+                MavenSearchBundle.message("intent.coordinates", effective.value.id)
 
             else -> ""
         }
@@ -658,7 +836,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
         val versionFilterRow = JPanel(BorderLayout(6, 0)).apply {
             add(versionFilterField, BorderLayout.CENTER)
-            add(releasesOnlyCheck, BorderLayout.EAST)
+            add(releasesOnlyCheck, BorderLayout.WEST)
+            add(sortVersionsCheck, BorderLayout.EAST)
         }
         val lowerTop = JPanel(BorderLayout(0, 4)).apply {
             add(versionHeader, BorderLayout.NORTH)
@@ -673,6 +852,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         splitter.secondComponent = lower
 
         val actions = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
+            add(refreshButton)
+            add(loadMoreButton)
             add(showRelocatedCheck)
             add(formatCombo)
             add(copyButton)
@@ -695,6 +876,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private fun modeLabel(mode: SearchMode): String = when (mode) {
         SearchMode.AUTO -> MavenSearchBundle.message("mode.auto")
         SearchMode.KEYWORD -> MavenSearchBundle.message("mode.keyword")
+        SearchMode.COORDINATES -> MavenSearchBundle.message("mode.coordinates")
         SearchMode.CLASS -> MavenSearchBundle.message("mode.class")
     }
 
@@ -721,6 +903,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val fqcn: String? = null,
         /** 索引报告的命中总数；null 表示数据源不提供。 */
         val totalFound: Int? = null,
+        /** 关键词搜索的原始查询串，用于“加载更多”。 */
+        val query: String? = null,
     )
 
     private companion object {

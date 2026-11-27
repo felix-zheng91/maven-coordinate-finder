@@ -8,7 +8,13 @@ sealed interface QueryIntent {
     data class ClassName(val fqcn: String) : QueryIntent
 }
 
-enum class SearchMode { AUTO, KEYWORD, CLASS }
+/**
+ * 搜索模式。
+ *
+ * [COORDINATES] 之前只存在于 [QueryIntent] 里：KEYWORD 模式会把 `g:a` 压平成普通
+ * 关键词，用户既看不到提示、也无法明确指定按坐标搜索。
+ */
+enum class SearchMode { AUTO, KEYWORD, COORDINATES, CLASS }
 
 /**
  * 判定用户到底想搜什么。规则刻意保守：宁可判成关键词，也不要把普通输入误判成类名。
@@ -39,4 +45,10 @@ object QueryClassifier {
 
         return QueryIntent.Keyword(text)
     }
+
+    /** 该输入能否解释成 groupId:artifactId。 */
+    fun coordinatesOrNull(raw: String): ArtifactCoordinates? =
+        COORDINATES.matchEntire(raw.trim())?.let {
+            ArtifactCoordinates(it.groupValues[1], it.groupValues[2])
+        }
 }

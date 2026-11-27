@@ -25,6 +25,12 @@
                 id="Maven Search"
                 displayType="BALLOON"
                 isLogByDefault="false"/>
+
+        <applicationConfigurable
+                parentId="tools"
+                id="dev.felix.mavensearch.settings"
+                displayName="Maven Coordinate Finder"
+                instance="dev.felix.mavensearch.settings.MavenSearchConfigurable"/>
     </extensions>
 
     <!-- since-build / until-build 由 Gradle 的 patchPluginXml 从 pluginConfiguration 注入 -->

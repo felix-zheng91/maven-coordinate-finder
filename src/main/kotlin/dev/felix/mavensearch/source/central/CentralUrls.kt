@@ -64,8 +64,12 @@ object CentralUrls {
         }
     }
 
-    /** artifact/jar 的下载地址，按仓库候选列表兜底时需要逐个拼。 */
-    fun jarUrl(coordinates: ArtifactCoordinates, version: String, repositoryBase: String = REPO1): String =
-        "$repositoryBase/${coordinates.directoryPath}/$version/" +
-            "${coordinates.artifactId}-$version.jar"
+    /** artifact 归档的下载地址；[extension] 由 packaging 决定（jar/aar/war…）。 */
+    fun archiveUrl(
+        coordinates: ArtifactCoordinates,
+        version: String,
+        extension: String = "jar",
+        repositoryBase: String = REPO1,
+    ): String = "$repositoryBase/${coordinates.directoryPath}/$version/" +
+        "${coordinates.artifactId}-$version.$extension"
 }

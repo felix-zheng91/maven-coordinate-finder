@@ -64,7 +64,7 @@ class JarClassVerifierTest {
         val verifier = JarClassVerifier(
             JarFakeHttp(jar, failFirstSuffix = true),
             // 单仓库：拿不到也换不到别处，必须上抛而不是判否
-            repositories = listOf(dev.felix.mavensearch.source.central.CentralUrls.REPO1),
+            repositories = { listOf(dev.felix.mavensearch.source.central.CentralUrls.REPO1) },
         )
 
         assertThrows(HttpException::class.java) {

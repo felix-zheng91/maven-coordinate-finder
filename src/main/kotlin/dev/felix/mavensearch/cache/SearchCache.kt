@@ -61,6 +61,11 @@ class SearchCache(
         synchronized(lock) { map.keys.removeIf { it.startsWith("$sourceId|") } }
     }
 
+    /** 清空全部条目。用于用户手动刷新（刚发布的版本不能被旧缓存挡住）。 */
+    fun clear() {
+        synchronized(lock) { map.clear() }
+    }
+
     /** 当前条目数，供测试与诊断使用。 */
     val size: Int get() = synchronized(lock) { map.size }
 }

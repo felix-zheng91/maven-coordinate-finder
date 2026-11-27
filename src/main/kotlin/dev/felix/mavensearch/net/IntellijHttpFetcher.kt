@@ -72,16 +72,21 @@ class IntellijHttpFetcher : HttpFetcher {
         return BinaryRange(bytes, 0, bytes.size.toLong(), code)
     }
 
-    /** 解析 `bytes 100-199/1234`，返回 (起始偏移, 总大小)。 */
-    private fun parseContentRange(value: String?): Pair<Long, Long>? {
-        if (value == null) return null
-        val match = CONTENT_RANGE.find(value) ?: return null
-        val start = match.groupValues[1].toLongOrNull() ?: return null
-        val total = match.groupValues[3].toLongOrNull() ?: return null
-        return start to total
-    }
+    internal companion object {
+        /**
+         * 解析 `bytes 100-199/1234`，返回 (起始偏移, 总大小)。
+         *
+         * 放在 companion 里是为了可独立测试：这是 Range 校验正确性的关键，
+         * 解析错会让整个 jar 探测按错误偏移切片。
+         */
+        fun parseContentRange(value: String?): Pair<Long, Long>? {
+            if (value == null) return null
+            val match = CONTENT_RANGE.find(value) ?: return null
+            val start = match.groupValues[1].toLongOrNull() ?: return null
+            val total = match.groupValues[3].toLongOrNull() ?: return null
+            return start to total
+        }
 
-    private companion object {
-        val CONTENT_RANGE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""")
+        private val CONTENT_RANGE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""")
     }
 }

@@ -2,6 +2,7 @@ package dev.felix.mavensearch.verify
 
 import dev.felix.mavensearch.cache.SearchCache
 import dev.felix.mavensearch.model.ArtifactCoordinates
+import dev.felix.mavensearch.model.MavenPackaging
 import dev.felix.mavensearch.net.BinaryRange
 import dev.felix.mavensearch.net.HttpException
 import dev.felix.mavensearch.net.HttpFetcher
@@ -24,8 +25,11 @@ import kotlinx.coroutines.sync.withPermit
 class JarClassVerifier(
     private val http: HttpFetcher,
     private val timeoutMs: () -> Int = { HttpFetcher.DEFAULT_TIMEOUT_MS },
-    /** 制品仓库候选，按顺序兜底：repo1 抖动时换等价仓库，而不是让校验整块失败。 */
-    private val repositories: List<String> = CentralUrls.REPOSITORIES,
+    /**
+     * 制品仓库候选，按顺序兜底：首选仓库（可配置）在前，官方仓库兜底。
+     * 用提供者而非固定列表，这样设置变更后无需重建验证器（也就不会丢缓存）。
+     */
+    private val repositories: () -> List<String> = { CentralUrls.REPOSITORIES },
     /** 同时进行的 jar 探测上限，避免被 repo1 限流。 */
     private val maxParallelProbes: Int = DEFAULT_MAX_PARALLEL_PROBES,
 ) : ClassVerifier {
@@ -51,7 +55,30 @@ class JarClassVerifier(
         coordinates: ArtifactCoordinates,
         version: String,
         fqcn: String,
-    ): Boolean = entries(coordinates, version).contains(fqcn.replace('.', '/') + ".class")
+    ): Boolean = contains(coordinates, version, fqcn, packaging = null)
+
+    /**
+     * 带打包类型的校验。
+     *
+     * `pom`/`aar`/`war` 无法通过扫描归档中央目录确认类是否存在
+     * （它们的类在嵌套归档里，或者根本没有归档）。这类 artifact 抛
+     * [JarProbeException] 表示为「无法确认」，而不是谎报「不存在」。
+     */
+    suspend fun contains(
+        coordinates: ArtifactCoordinates,
+        version: String,
+        fqcn: String,
+        packaging: String?,
+    ): Boolean {
+        if (!MavenPackaging.isDirectlyProbeable(packaging)) {
+            throw JarProbeException(
+                "${coordinates.id} is packaged as ${packaging ?: "pom"}; " +
+                    "its classes cannot be confirmed by scanning the archive directory",
+            )
+        }
+        val extension = MavenPackaging.extensionOf(packaging) ?: "jar"
+        return entries(coordinates, version, extension).contains(fqcn.replace('.', '/') + ".class")
+    }
 
     /**
      * 该 artifact:version 的 jar 内全部条目名。
@@ -62,12 +89,12 @@ class JarClassVerifier(
     private suspend fun entries(
         coordinates: ArtifactCoordinates,
         version: String,
+        extension: String,
     ): Set<String> {
-        val key = "${coordinates.id}:$version"
+        val key = "${coordinates.id}:$version:$extension"
         return cache.getOrLoad(key) {
-            val names = probeWithRepoFallback(coordinates, version)
             // 只有确定结论才会被记住；loader 抛出的异常不会产生缓存条目。
-            names
+            probeWithRepoFallback(coordinates, version, extension)
         }
     }
 
@@ -78,15 +105,17 @@ class JarClassVerifier(
     private suspend fun probeWithRepoFallback(
         coordinates: ArtifactCoordinates,
         version: String,
+        extension: String,
     ): Set<String> {
+        val candidates = repositories()
         var lastError: HttpException? = null
-        for ((index, base) in repositories.withIndex()) {
-            val url = CentralUrls.jarUrl(coordinates, version, base)
+        for ((index, base) in candidates.withIndex()) {
+            val url = CentralUrls.archiveUrl(coordinates, version, extension, base)
             try {
                 return permits.withPermit { probe(url) }
             } catch (e: HttpException) {
                 lastError = e
-                if (index < repositories.lastIndex) delay(RETRY_DELAY_MS)
+                if (index < candidates.lastIndex) delay(RETRY_DELAY_MS)
             }
         }
         throw lastError ?: HttpException("no repository available")

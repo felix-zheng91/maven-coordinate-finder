@@ -29,7 +29,11 @@ class MavenCentralSource(
     override val id: String,
     override val displayName: String,
     private val timeoutMs: () -> Int = { HttpFetcher.DEFAULT_TIMEOUT_MS },
-    private val repositories: List<String> = CentralUrls.REPOSITORIES,
+    /**
+     * 制品仓库候选（提供者）。默认官方仓库；应用可以注入可配置的链。
+     * 用提供者而非固定列表，设置变更后无需重建数据源。
+     */
+    private val repositoriesProvider: () -> List<String> = { CentralUrls.REPOSITORIES },
 ) : ArtifactSearchSource {
 
     override val capabilities: Set<SourceCapability> = setOf(
@@ -144,12 +148,13 @@ class MavenCentralSource(
     }
 
     /**
-     * 版本列表：repo1 抖动时按 [repositories] 顺序换等价仓库。
+     * 版本列表：repo1 抖动时按候选仓库链顺序换等价仓库。
      *
      * 只对“端点不可用”类错误换仓库；4xx（该坐标确实没有 metadata）直接上抛，
      * 避免把 404 变成 N 次无意义请求。
      */
     private suspend fun fetchWithRepoFallback(urlFor: (String) -> String): String {
+        val repositories = repositoriesProvider()
         var lastError: HttpException? = null
         for ((index, base) in repositories.withIndex()) {
             try {

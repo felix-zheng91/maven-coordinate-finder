@@ -50,7 +50,7 @@ mise use java@temurin-25.0.4+101.0.LTS
 
 ## 使用
 
-1. 打开右侧 **Maven Search** 工具窗口；
+1. 打开右侧 **Maven Coordinates** 工具窗口；
 2. 输入关键词（`guava`）、坐标（`com.google.guava:guava`）或完整类名（`com.google.gson.Gson`）；
 3. 选中左侧 artifact，下方会列出 `maven-metadata.xml` 里的全部版本；
 4. 在版本上按 `Enter` / 双击 / `Ctrl+C`，或点「复制」，把片段写入剪贴板。
@@ -62,6 +62,24 @@ mise use java@temurin-25.0.4+101.0.LTS
 | 复制选中版本 | `Enter` / 双击 / `Ctrl+C` |
 
 底部下拉框可切换片段格式：Maven XML / Gradle Groovy / Gradle Kotlin DSL / 仅坐标。
+
+版本区顶部有过滤框与「仅 release」开关；关键词结果被截断时底部会出现「加载更多」，
+状态栏会说明「共 N 条，显示前 M 条」。
+
+## 设置
+
+`Settings → Tools → Maven Coordinate Finder`：
+
+| 项 | 说明 |
+|---|---|
+| 每页结果数 | 关键词搜索一次取回的条数（配合「加载更多」继续翻页） |
+| 请求超时 | 单次请求的超时毫秒数 |
+| 搜索防抖 | 输入停止多久后触发搜索 |
+| 首选仓库地址 | 私有 Nexus / 镜像，留空使用官方仓库；失败仍回退官方仓库 |
+| 显示近似结果 | 类名反查时是否展示 shade/relocate 的副本 |
+
+缓存是内存态（TTL 5 分钟，IDE 重启即清空）。刚发布的版本可能被它挡住：
+点结果区上方的「刷新」清空缓存并重新搜索，或在设置页点 Apply 也会清空。
 
 ## 数据源
 
@@ -99,9 +117,14 @@ Maven Central 的 `fc:` 类名索引对大型 artifact 覆盖很差：搜 `com.g
 64KB 定位中央目录，再按需取回中央目录本身，**直接从 jar 内容确认这个 `.class` 存在**。
 这条路径不依赖任何搜索索引，通常只需下载 60-270KB。
 
-校验结论是三态，不会混淆「确认不在 jar 里」与「没能确认」：确认包含显示 **✓**，
-确认不包含显示 **✗ jar 中不存在**，因网络/解析问题没验成功则显示 **⚠ 校验失败**。
+校验结论是四态，不会混淆「确认不在归档里」与「没能确认」：确认包含显示 **✓**，
+确认不包含显示 **✗ jar 中不存在**，因网络/解析问题没验成功则显示 **⚠ 校验失败**，
+超出自动校验上限的行显示 **– 未校验**。
 瞬时故障（超时、5xx）不会被当成「该类不存在」，也不会写入缓存。
+
+只有 `jar` 打包的 artifact 能用这种方式校验：`pom`（如 BOM）没有归档，
+`aar`/`war` 的类在嵌套归档里。这些 artifact 会显示打包类型并标注 **⚠ 校验失败**
+（即「无法确认」），而不是谎报「不存在」。
 
 ### 类名索引不可用时的降级
 
@@ -149,7 +172,7 @@ src/main/kotlin/dev/felix/mavensearch/
 ./gradlew test
 ```
 
-62 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
+84 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
 片段生成、数据源回退（端点 + 仓库）、缓存 single-flight、设置序列化往返、
-jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景），
-以及在真实平台环境里构造面板。
+jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景与 Content-Range 解析）、
+打包类型语义、版本排序、坐标意图，以及在真实平台环境里构造面板与设置界面。

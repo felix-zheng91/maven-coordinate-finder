@@ -55,6 +55,8 @@ data class ClassMatch(
     val matchedClassNames: List<String>,
     val confidence: Confidence,
     val matchedVersion: String? = null,
+    /** 索引报告的打包类型；决定能否直接扫描归档中央目录来校验。 */
+    val packaging: String? = null,
 ) {
     enum class Confidence { EXACT, RELOCATED }
 }

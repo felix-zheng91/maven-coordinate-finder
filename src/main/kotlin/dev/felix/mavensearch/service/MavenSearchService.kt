@@ -49,6 +49,7 @@ class MavenSearchService(
                 id = SOURCE_CENTRAL,
                 displayName = "Maven Central",
                 timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
+                repositoriesProvider = ::repositoryChain,
             ),
             MavenCentralSource(
                 http = http,
@@ -58,11 +59,24 @@ class MavenSearchService(
                 id = SOURCE_CENTRAL_FAST,
                 displayName = "Maven Central (Fast)",
                 timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
+                repositoriesProvider = ::repositoryChain,
             ),
         )
     ).associateBy { it.id }
 
-    private val jarVerifier = JarClassVerifier(http)
+    /**
+     * 仓库候选链：设置里的首选仓库在前，官方仓库兜底。
+     * 之前 repo1 是硬编码常量，私有仓库/镜像无法接入。
+     */
+    private fun repositoryChain(): List<String> {
+        val preferred = MavenSearchSettings.getInstance().state.repositoryBase
+            .trim()
+            .trimEnd('/')
+            .ifEmpty { CentralUrls.REPO1 }
+        return (listOf(preferred) + CentralUrls.REPOSITORIES).distinct()
+    }
+
+    private val jarVerifier = JarClassVerifier(http, repositories = ::repositoryChain)
 
     /** 类名索引失效时的降级搜索：新端点找候选 + jar 内容校验。 */
     private val classFallback = ClassFallbackSearch(
@@ -84,10 +98,14 @@ class MavenSearchService(
     val currentSource: ArtifactSearchSource
         get() = sources[sourceIdProvider()] ?: sources.getValue(SOURCE_CENTRAL)
 
-    suspend fun searchArtifacts(query: String, limit: Int): ArtifactSearchPage {
+    suspend fun searchArtifacts(
+        query: String,
+        limit: Int,
+        offset: Int = 0,
+    ): ArtifactSearchPage {
         val source = currentSource
-        return cache.getOrLoad("${source.id}|kw|$query|$limit") {
-            source.searchArtifactsPage(query, limit)
+        return cache.getOrLoad("${source.id}|kw|$query|$limit|$offset") {
+            source.searchArtifactsPage(query, limit, offset)
         }
     }
 
@@ -130,13 +148,22 @@ class MavenSearchService(
         coordinates: ArtifactCoordinates,
         version: String?,
         fqcn: String,
+        packaging: String? = null,
     ): Boolean {
         // 走带缓存的 listVersions：同一 artifact 的 release 只解析一次
         val resolved = version
             ?: listVersions(coordinates).release
             ?: throw JarProbeException("no release version for ${coordinates.id}")
-        return jarVerifier.contains(coordinates, resolved, fqcn)
+        return jarVerifier.contains(coordinates, resolved, fqcn, packaging)
     }
+
+    /**
+     * 清空所有缓存。
+     *
+     * 刚发布的 artifact 在 TTL（默认 5 分钟）内查不到，用户需要一条自救路径；
+     * 之前 invalidateSource 全仓库无调用，等于缓存只能等过期。
+     */
+    fun clearCache() = cache.clear()
 
     override fun dispose() = Unit
 
