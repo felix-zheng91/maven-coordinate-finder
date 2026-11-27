@@ -96,4 +96,13 @@ class CentralJsonParserTest {
             CentralJsonParser.parseArtifactSearch("<html>gateway timeout</html>")
         }
     }
+
+    /** O5：numFound 必须被读出来，而不是丢掉。 */
+    @Test
+    fun `page parsing keeps the total hit count`() {
+        val page = CentralJsonParser.parseArtifactSearchPage(Fixtures.load("keyword-guava.json"))
+
+        assertEquals(5, page.docs.size)
+        assertEquals(88, page.totalFound)
+    }
 }

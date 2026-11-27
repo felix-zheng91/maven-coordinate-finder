@@ -73,6 +73,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private val versionHeader = JBLabel()
 
     private val statusLabel = JBLabel()
+    private val versionFilterField = JBTextField()
+    private val releasesOnlyCheck = JCheckBox()
     private val formatCombo = ComboBox<DependencyFormat>()
     private val showRelocatedCheck = JCheckBox()
     private val copyButton = JButton()
@@ -91,6 +93,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private var versionGeneration = 0L
 
     private var lastRows: List<ArtifactRow> = emptyList()
+    private var allVersions: List<ArtifactVersion> = emptyList()
     private var persistentStatus: String = ""
     private var initializing = true
 
@@ -186,7 +189,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         }
 
         else -> {
-            val results = service.searchArtifacts(text, settings.pageSize)
+            val page = service.searchArtifacts(text, settings.pageSize)
+            val results = page.docs
             QueryOutcome(
                 // 不展示搜索索引里的 latestVersion：它可能滞后数月（实测 guava 差 2 个版本），
                 // 真正的版本信息以选中后加载的 maven-metadata.xml 为准。
@@ -204,6 +208,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
                 exactCount = results.size,
                 relocatedCount = 0,
                 kind = OutcomeKind.KEYWORD,
+                totalFound = page.totalFound,
             )
         }
     }
@@ -311,7 +316,18 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             if (outcome.rows.isEmpty()) {
                 MavenSearchBundle.message("status.no.results")
             } else {
-                MavenSearchBundle.message("status.found", outcome.rows.size, elapsedMs)
+                val total = outcome.totalFound
+                if (total != null && total > outcome.rows.size) {
+                    // 区分“只有这么多”和“被 pageSize 截断了”
+                    MavenSearchBundle.message(
+                        "status.found.paged",
+                        outcome.rows.size,
+                        total,
+                        elapsedMs,
+                    )
+                } else {
+                    MavenSearchBundle.message("status.found", outcome.rows.size, elapsedMs)
+                }
             }
 
         OutcomeKind.CLASS -> when {
@@ -328,7 +344,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             outcome.exactCount > 0 -> buildString {
                 append(MavenSearchBundle.message("status.class.found", outcome.exactCount, elapsedMs))
                 if (outcome.relocatedCount > 0) {
-                    append("  ·  ")
+                    append(MavenSearchBundle.message("status.separator"))
                     append(MavenSearchBundle.message("status.class.hidden", outcome.relocatedCount))
                 }
             }
@@ -350,9 +366,28 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     // ---------------------------------------------------------------- 版本
 
+    /** O4：160 条版本平铺不好找，按输入串过滤，并可只看 release。 */
+    private fun renderVersions() {
+        val needle = versionFilterField.text.trim()
+        val visible = allVersions.filter { version ->
+            (needle.isEmpty() || version.version.contains(needle, ignoreCase = true)) &&
+                (!releasesOnlyCheck.isSelected || version.isRelease)
+        }
+        val previous = versionList.selectedValue?.version
+        versionModel.replaceAll(visible)
+        val index = visible.indexOfFirst { it.version == previous }
+        versionList.selectedIndex = when {
+            index >= 0 -> index
+            visible.isNotEmpty() -> 0
+            else -> -1
+        }
+        updateCopyButton()
+    }
+
     private fun loadVersions(coordinates: ArtifactCoordinates) {
         val generation = ++versionGeneration
         versionJob?.cancel()
+        allVersions = emptyList()
         versionModel.removeAll()
         versionHeader.text = MavenSearchBundle.message("version.loading", coordinates.id)
         updateCopyButton()
@@ -372,18 +407,27 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
             if (generation != versionGeneration) return@launch
 
-            versionModel.replaceAll(list.versions)
+            allVersions = list.versions
             versionHeader.text =
                 MavenSearchBundle.message("version.header", coordinates.id, list.versions.size)
-            if (list.versions.isNotEmpty()) versionList.selectedIndex = 0
-            updateCopyButton()
+            renderVersions()
         }
     }
 
     private fun clearVersions() {
         ++versionGeneration
         versionJob?.cancel()
+        allVersions = emptyList()
         versionModel.removeAll()
+        versionFilterField.emptyText.text = MavenSearchBundle.message("version.filter.placeholder")
+        releasesOnlyCheck.text = MavenSearchBundle.message("version.filter.releaseOnly")
+        versionFilterField.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent) = renderVersions()
+            override fun removeUpdate(e: DocumentEvent) = renderVersions()
+            override fun changedUpdate(e: DocumentEvent) = renderVersions()
+        })
+        releasesOnlyCheck.addActionListener { renderVersions() }
+
         versionHeader.text = MavenSearchBundle.message("version.header.empty")
         updateCopyButton()
     }
@@ -407,7 +451,11 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val snippet = try {
             DependencySnippetBuilder.build(row.coordinates, version.version, format)
         } catch (e: IllegalArgumentException) {
-            showError(e)
+            // 坐标来自远端索引，属于脏数据而非用户操作错误：
+            // 弹通知太吵，降级为状态栏灰字提示，并禁用复制按钮。
+            persistentStatus = MavenSearchBundle.message("status.snippet.unsafe", e.message ?: "")
+            restoreStatus()
+            updateCopyButton()
             return
         }
 
@@ -430,7 +478,11 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     private fun flashStatus(message: String) {
         statusLabel.text = message
-        statusLabel.foreground = JBColor.GREEN
+        // 固定绿色在暗色主题下对比度很差；用主题感知的提示色
+        statusLabel.foreground = JBColor.namedColor(
+            "MavenSearch.status.successForeground",
+            JBColor(0x2E7D32, 0x81C784),
+        )
         statusResetTimer.restart()
     }
 
@@ -604,8 +656,16 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             add(modeRow, BorderLayout.CENTER)
         }
 
-        val lower = JPanel(BorderLayout()).apply {
+        val versionFilterRow = JPanel(BorderLayout(6, 0)).apply {
+            add(versionFilterField, BorderLayout.CENTER)
+            add(releasesOnlyCheck, BorderLayout.EAST)
+        }
+        val lowerTop = JPanel(BorderLayout(0, 4)).apply {
             add(versionHeader, BorderLayout.NORTH)
+            add(versionFilterRow, BorderLayout.CENTER)
+        }
+        val lower = JPanel(BorderLayout()).apply {
+            add(lowerTop, BorderLayout.NORTH)
             add(JBScrollPane(versionList), BorderLayout.CENTER)
         }
 
@@ -659,6 +719,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val kind: OutcomeKind,
         val degraded: Boolean = false,
         val fqcn: String? = null,
+        /** 索引报告的命中总数；null 表示数据源不提供。 */
+        val totalFound: Int? = null,
     )
 
     private companion object {

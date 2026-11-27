@@ -5,6 +5,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -67,5 +68,28 @@ class SearchCacheTest {
         cache.getOrLoad("b|kw|x") { reloads.incrementAndGet(); 9 }
 
         assertEquals(1, reloads.get())
+    }
+
+    /** O11：容量上限生效，且淘汰的是最久未使用的那个条目。 */
+    @Test
+    fun `evicts least recently used entries beyond capacity`() = runBlocking {
+        val cache = SearchCache(maxEntries = 3, ttlMs = 60_000)
+        cache.getOrLoad("a") { "A" }
+        cache.getOrLoad("b") { "B" }
+        cache.getOrLoad("c") { "C" }
+        // 访问 a：最久未使用的变成 b
+        cache.getOrLoad("a") { "A2" }
+        // 插入 d 触发淘汰，应淘汰 b 而不是 a
+        cache.getOrLoad("d") { "D" }
+
+        val reloaded = mutableListOf<String>()
+        cache.getOrLoad("a") { reloaded += "a"; "A" }
+        cache.getOrLoad("c") { reloaded += "c"; "C" }
+        cache.getOrLoad("d") { reloaded += "d"; "D" }
+        assertEquals("a/c/d should still be cached", emptyList<String>(), reloaded)
+
+        cache.getOrLoad("b") { reloaded += "b"; "B" }
+        assertEquals(listOf("b"), reloaded)
+        assertTrue(cache.size <= 3)
     }
 }

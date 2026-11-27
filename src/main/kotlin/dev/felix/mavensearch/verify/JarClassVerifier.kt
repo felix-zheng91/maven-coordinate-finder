@@ -7,6 +7,8 @@ import dev.felix.mavensearch.net.HttpException
 import dev.felix.mavensearch.net.HttpFetcher
 import dev.felix.mavensearch.source.central.CentralUrls
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 类名反查的独立验证器：直接从 repo1 读取 jar 的中央目录，确认某个 `.class` 真实存在。
@@ -24,22 +26,49 @@ class JarClassVerifier(
     private val timeoutMs: () -> Int = { HttpFetcher.DEFAULT_TIMEOUT_MS },
     /** 制品仓库候选，按顺序兜底：repo1 抖动时换等价仓库，而不是让校验整块失败。 */
     private val repositories: List<String> = CentralUrls.REPOSITORIES,
+    /** 同时进行的 jar 探测上限，避免被 repo1 限流。 */
+    private val maxParallelProbes: Int = DEFAULT_MAX_PARALLEL_PROBES,
 ) : ClassVerifier {
     /**
-     * 使用带 TTL/容量上限的缓存，而不是无限增长的裸 map：
-     * 长期使用下条目数有界，且错误结论不会永久驻留。
+     * 按 `artifact:version` 缓存**解析后的条目名集合**，而不是按类名缓存布尔值。
+     *
+     * 一个 jar 的中央目录只下载一次，之后同一 artifact 的其它类名在内存里判断即可
+     * （maven-metadata.xml 那种一次列出一批类的场景省掉 N-1 次下载）。
+     * 仍然带 TTL/容量上限，且只有解析成功的集合才进缓存。
      */
     private val cache = SearchCache(maxEntries = MAX_CACHED_RESULTS, ttlMs = CACHE_TTL_MS)
+
+    /**
+     * jar 探测的并发闸门。
+     *
+     * 之前面板的 5 个校验协程与降级搜索的 6 路并发各管各的，合计最多 11 条
+     * 并发连接打向 repo1。现在由验证器统一持有：所有调用方共享这一个上限，
+     * 降级搜索因此不再自己维护 Semaphore。
+     */
+    private val permits = Semaphore(maxParallelProbes)
 
     override suspend fun contains(
         coordinates: ArtifactCoordinates,
         version: String,
         fqcn: String,
-    ): Boolean {
-        val classPath = fqcn.replace('.', '/') + ".class"
-        val key = "${coordinates.id}:$version|$classPath"
-        // 只有确定结论才会被 cache 记住；loader 抛出的异常不会产生缓存条目。
-        return cache.getOrLoad(key) { probeWithRepoFallback(coordinates, version, classPath) }
+    ): Boolean = entries(coordinates, version).contains(fqcn.replace('.', '/') + ".class")
+
+    /**
+     * 该 artifact:version 的 jar 内全部条目名。
+     *
+     * 一次下载服务任意多次类名查询；抛异常表示无法确认（不会被缓存），
+     * 返回空集合表示 jar 确定不存在。
+     */
+    private suspend fun entries(
+        coordinates: ArtifactCoordinates,
+        version: String,
+    ): Set<String> {
+        val key = "${coordinates.id}:$version"
+        return cache.getOrLoad(key) {
+            val names = probeWithRepoFallback(coordinates, version)
+            // 只有确定结论才会被记住；loader 抛出的异常不会产生缓存条目。
+            names
+        }
     }
 
     /**
@@ -49,13 +78,12 @@ class JarClassVerifier(
     private suspend fun probeWithRepoFallback(
         coordinates: ArtifactCoordinates,
         version: String,
-        classPath: String,
-    ): Boolean {
+    ): Set<String> {
         var lastError: HttpException? = null
         for ((index, base) in repositories.withIndex()) {
             val url = CentralUrls.jarUrl(coordinates, version, base)
             try {
-                return probe(url, classPath)
+                return permits.withPermit { probe(url) }
             } catch (e: HttpException) {
                 lastError = e
                 if (index < repositories.lastIndex) delay(RETRY_DELAY_MS)
@@ -64,15 +92,15 @@ class JarClassVerifier(
         throw lastError ?: HttpException("no repository available")
     }
 
-    private suspend fun probe(url: String, classPath: String): Boolean {
+    private suspend fun probe(url: String): Set<String> {
         val tail = http.getSuffix(url, TAIL_BYTES, timeoutMs())
-        if (!hasUsablePayload(tail.statusCode)) return false
+        if (!hasUsablePayload(tail.statusCode)) return emptySet()
 
         val location = ZipCentralDirectory.locate(tail.bytes, tail.startOffset, tail.totalSize)
             ?: throw JarProbeException("no ZIP central directory in $url")
 
         val cdBytes = centralDirectory(url, location, tail)
-        return ZipCentralDirectory.containsEntry(cdBytes, classPath)
+        return ZipCentralDirectory.entryNames(cdBytes).toHashSet()
     }
 
     /**
@@ -130,6 +158,7 @@ class JarClassVerifier(
         const val TAIL_BYTES = 64 * 1024
         const val RETRY_DELAY_MS = 150L
         const val MAX_CACHED_RESULTS = 512
+        const val DEFAULT_MAX_PARALLEL_PROBES = 4
         const val CACHE_TTL_MS = 10 * 60_000L
     }
 }

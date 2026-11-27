@@ -5,6 +5,7 @@ import dev.felix.mavensearch.model.ArtifactVersion
 import dev.felix.mavensearch.model.ArtifactVersionList
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
+import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -17,8 +18,14 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 object MavenMetadataParser {
 
+    /**
+     * DocumentBuilderFactory 的构造与 feature 设置有一定开销，且配置恒定，
+     * 因此每个线程复用一个实例（DocumentBuilderFactory 本身不是线程安全的）。
+     */
+    private val factory = ThreadLocal.withInitial { hardenedFactory() }
+
     fun parse(xml: String, coordinates: ArtifactCoordinates): ArtifactVersionList {
-        val doc = hardenedFactory().newDocumentBuilder()
+        val doc = factory.get().newDocumentBuilder()
             .parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
 
         val versioning = doc.getElementsByTagName("versioning").item(0) as? Element
@@ -46,12 +53,21 @@ object MavenMetadataParser {
         )
     }
 
-    /** XML 来自网络，必须关掉外部实体，防 XXE。 */
+    /**
+     * XML 来自网络，必须关掉外部实体，防 XXE。
+     *
+     * 除了 legacy 的 feature 开关，再补 JAXP 1.5 的 ACCESS_EXTERNAL_* 属性：
+     * 两者是不同层的防护，同时设上，换 XML 实现时仍然生效。
+     */
     private fun hardenedFactory(): DocumentBuilderFactory =
         DocumentBuilderFactory.newInstance().apply {
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
             setFeature("http://xml.org/sax/features/external-general-entities", false)
             setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            // 某些实现不支持这两个属性，设置失败不应让插件整体不可用
+            runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "") }
+            runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "") }
             isXIncludeAware = false
             isExpandEntityReferences = false
         }

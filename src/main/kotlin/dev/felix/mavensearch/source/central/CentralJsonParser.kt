@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonSyntaxException
 import dev.felix.mavensearch.model.ArtifactCoordinates
+import dev.felix.mavensearch.model.ArtifactSearchPage
 import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ClassMatch
 
@@ -19,7 +20,24 @@ import dev.felix.mavensearch.model.ClassMatch
 object CentralJsonParser {
 
     fun parseArtifactSearch(json: String): List<ArtifactSearchResult> =
-        docs(root(json)).mapNotNull { element ->
+        parseArtifactSearchPage(json).docs
+
+    /**
+     * 关键词搜索：同时读回 `response.numFound`。
+     *
+     * 之前这个字段被直接丢掉，状态栏只能说“找到 N 个”，
+     * 用户无法判断是“只有这么多”还是“被 pageSize 截断了”。
+     */
+    fun parseArtifactSearchPage(json: String): ArtifactSearchPage {
+        val root = root(json)
+        return ArtifactSearchPage(
+            docs = parseDocs(docs(root)),
+            totalFound = root.objectOrNull("response")?.intOrNull("numFound"),
+        )
+    }
+
+    private fun parseDocs(elements: JsonArray): List<ArtifactSearchResult> =
+        elements.mapNotNull { element ->
             val obj = element.asJsonObject
             val groupId = obj.stringOrNull("g") ?: return@mapNotNull null
             val artifactId = obj.stringOrNull("a") ?: return@mapNotNull null

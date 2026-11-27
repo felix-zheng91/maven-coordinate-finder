@@ -120,6 +120,25 @@ class JarClassVerifierTest {
         assertEquals(afterFirst, http.suffixRequests)
     }
 
+
+    /** O1：同一 artifact:version 的多个类名查询只下载一次。 */
+    @Test
+    fun `one jar download serves multiple class lookups`() = runBlocking {
+        val jar = TestJar.create(
+            mapOf(
+                "com/example/Foo.class" to "x",
+                "com/example/Bar.class" to "x",
+            ),
+        )
+        val http = JarFakeHttp(jar)
+        val verifier = JarClassVerifier(http)
+
+        assertTrue(verifier.contains(coordinates, "1.0", "com.example.Foo"))
+        assertTrue(verifier.contains(coordinates, "1.0", "com.example.Bar"))
+        assertFalse(verifier.contains(coordinates, "1.0", "com.example.Baz"))
+        assertEquals(1, http.suffixRequests)
+    }
+
     private class JarFakeHttp(
         private val bytes: ByteArray,
         private val status: Int = 206,

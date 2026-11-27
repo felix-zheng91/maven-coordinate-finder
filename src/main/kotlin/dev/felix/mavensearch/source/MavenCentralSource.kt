@@ -1,6 +1,7 @@
 package dev.felix.mavensearch.source
 
 import dev.felix.mavensearch.model.ArtifactCoordinates
+import dev.felix.mavensearch.model.ArtifactSearchPage
 import dev.felix.mavensearch.model.ArtifactSearchResult
 import dev.felix.mavensearch.model.ArtifactVersionList
 import dev.felix.mavensearch.model.ClassMatch
@@ -49,12 +50,19 @@ class MavenCentralSource(
         query: String,
         limit: Int,
         offset: Int,
-    ): List<ArtifactSearchResult> {
+    ): List<ArtifactSearchResult> =
+        searchArtifactsPage(query, limit, offset).docs
+
+    override suspend fun searchArtifactsPage(
+        query: String,
+        limit: Int,
+        offset: Int,
+    ): ArtifactSearchPage {
         val luceneQuery = CentralUrls.keywordQuery(query)
         val body = fetchWithFallback { endpoint ->
             "$endpoint?q=${CentralUrls.enc(luceneQuery)}&rows=$limit&start=$offset&wt=json"
         }
-        return CentralJsonParser.parseArtifactSearch(body)
+        return CentralJsonParser.parseArtifactSearchPage(body)
     }
 
     override suspend fun listVersions(coordinates: ArtifactCoordinates): ArtifactVersionList {
@@ -93,18 +101,46 @@ class MavenCentralSource(
      * 实测：legacy 端点排序明显更好（搜 guava 第一条就是 com.google.guava:guava），
      * 但约 1/5 的请求会超时；新端点稳定但把 guava 排到第 9 位。两者互补。
      */
+    /**
+     * 每个端点最多尝试 [ATTEMPTS_PER_ENDPOINT] 次。
+     *
+     * 首轮只等 [FIRST_ATTEMPT_TIMEOUT_CAP_MS]，避免一次挂住的请求把用户按在
+     * 4 秒超时上干等；重试时才用完整超时。之前这里完全没有重试，
+     * 而版本列表却有，两套策略不一致。
+     */
     private suspend fun fetchWithFallback(urlFor: (String) -> String): String {
         val endpoints = listOf(primaryEndpoint, fallbackEndpoint).distinct()
         var lastError: HttpException? = null
         for ((index, endpoint) in endpoints.withIndex()) {
             try {
-                return http.get(urlFor(endpoint), timeoutMs = timeoutMs()).requireSuccess().body
+                return getWithRetry(urlFor(endpoint))
             } catch (e: HttpException) {
                 lastError = e
                 if (index < endpoints.lastIndex) delay(150)
             }
         }
         throw lastError ?: HttpException("no endpoint available")
+    }
+
+    /** 轻量重试：首轮用较短超时快速失败，重试时才允许等满配置的超时。 */
+    private suspend fun getWithRetry(url: String): String {
+        var lastError: HttpException? = null
+        for (attempt in 0 until ATTEMPTS_PER_ENDPOINT) {
+            val budget = if (attempt == 0) {
+                minOf(timeoutMs(), FIRST_ATTEMPT_TIMEOUT_CAP_MS)
+            } else {
+                timeoutMs()
+            }
+            try {
+                return http.get(url, timeoutMs = budget).requireSuccess().body
+            } catch (e: HttpException) {
+                lastError = e
+                // 4xx 是确定性结果，重试无意义
+                if (e.statusCode != null && e.statusCode in 400..499) throw e
+                if (attempt < ATTEMPTS_PER_ENDPOINT - 1) delay(150)
+            }
+        }
+        throw lastError ?: HttpException("request failed")
     }
 
     /**
@@ -156,5 +192,7 @@ class MavenCentralSource(
 
     private companion object {
         const val MAX_CONSECUTIVE_TIMEOUTS = 2
+        const val ATTEMPTS_PER_ENDPOINT = 2
+        const val FIRST_ATTEMPT_TIMEOUT_CAP_MS = 2_000
     }
 }

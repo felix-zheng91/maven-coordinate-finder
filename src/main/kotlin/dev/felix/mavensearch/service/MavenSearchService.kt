@@ -5,7 +5,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import dev.felix.mavensearch.cache.SearchCache
 import dev.felix.mavensearch.model.ArtifactCoordinates
-import dev.felix.mavensearch.model.ArtifactSearchResult
+import dev.felix.mavensearch.model.ArtifactSearchPage
 import dev.felix.mavensearch.model.ArtifactVersionList
 import dev.felix.mavensearch.model.ClassSearchOutcome
 import dev.felix.mavensearch.net.HttpFetcher
@@ -23,39 +23,53 @@ import dev.felix.mavensearch.verify.JarProbeException
 
 /**
  * application 级服务：搜索结果与项目无关，缓存应当跨项目共享。
+ *
+ * 依赖全部从构造函数注入（[http]、[sources]、[cache]），默认参数才去查
+ * 全局单例。这样 Service 层的编排逻辑可以在纯单元测试里离线验证，
+ * 不需要启动 IDE 平台。
  */
 @Service(Service.Level.APP)
-class MavenSearchService : Disposable {
+class MavenSearchService(
+    private val http: HttpFetcher = IntellijHttpFetcher(),
+    private val cache: SearchCache = SearchCache(),
+    sources: List<ArtifactSearchSource>? = null,
+    /** 当前数据源 id 的来源。默认读设置，测试里可以固定住而不碰平台单例。 */
+    private val sourceIdProvider: () -> String = {
+        MavenSearchSettings.getInstance().state.sourceId
+    },
+) : Disposable {
 
-    private val http: HttpFetcher = IntellijHttpFetcher()
-    private val cache = SearchCache()
-    private val jarVerifier = JarClassVerifier(http)
-
-    private val sources: Map<String, ArtifactSearchSource> = listOf(
-        MavenCentralSource(
-            http = http,
-            // 默认源：legacy 排序更好，失败时回退到更快的新端点
-            primaryEndpoint = CentralUrls.LEGACY_SOLR,
-            fallbackEndpoint = CentralUrls.NEW_SOLR,
-            id = SOURCE_CENTRAL,
-            displayName = "Maven Central",
-            timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
-        ),
-        MavenCentralSource(
-            http = http,
-            // 备用源：新端点优先（更快），失败时回退到 legacy
-            primaryEndpoint = CentralUrls.NEW_SOLR,
-            fallbackEndpoint = CentralUrls.LEGACY_SOLR,
-            id = SOURCE_CENTRAL_FAST,
-            displayName = "Maven Central (Fast)",
-            timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
-        ),
+    private val sources: Map<String, ArtifactSearchSource> = (
+        sources ?: listOf(
+            MavenCentralSource(
+                http = http,
+                // 默认源：legacy 排序更好，失败时回退到更快的新端点
+                primaryEndpoint = CentralUrls.LEGACY_SOLR,
+                fallbackEndpoint = CentralUrls.NEW_SOLR,
+                id = SOURCE_CENTRAL,
+                displayName = "Maven Central",
+                timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
+            ),
+            MavenCentralSource(
+                http = http,
+                // 备用源：新端点优先（更快），失败时回退到 legacy
+                primaryEndpoint = CentralUrls.NEW_SOLR,
+                fallbackEndpoint = CentralUrls.LEGACY_SOLR,
+                id = SOURCE_CENTRAL_FAST,
+                displayName = "Maven Central (Fast)",
+                timeoutMs = { MavenSearchSettings.getInstance().state.requestTimeoutMs },
+            ),
+        )
     ).associateBy { it.id }
+
+    private val jarVerifier = JarClassVerifier(http)
 
     /** 类名索引失效时的降级搜索：新端点找候选 + jar 内容校验。 */
     private val classFallback = ClassFallbackSearch(
         keywordSearch = { query, limit -> stableSource.searchArtifacts(query, limit) },
-        releaseResolver = { coordinates -> stableSource.listVersions(coordinates).release },
+        // 走带缓存的 listVersions，而不是直连数据源：metadata 只拉一次，
+        // 降级路径里 20 个候选不会各拉一次。
+        releaseResolver = { coordinates -> listVersions(coordinates).release },
         verifier = jarVerifier,
     )
 
@@ -68,13 +82,12 @@ class MavenSearchService : Disposable {
 
     /** 设置里的 id 失效时回退到主数据源。 */
     val currentSource: ArtifactSearchSource
-        get() = sources[MavenSearchSettings.getInstance().state.sourceId]
-            ?: sources.getValue(SOURCE_CENTRAL)
+        get() = sources[sourceIdProvider()] ?: sources.getValue(SOURCE_CENTRAL)
 
-    suspend fun searchArtifacts(query: String, limit: Int): List<ArtifactSearchResult> {
+    suspend fun searchArtifacts(query: String, limit: Int): ArtifactSearchPage {
         val source = currentSource
         return cache.getOrLoad("${source.id}|kw|$query|$limit") {
-            source.searchArtifacts(query, limit)
+            source.searchArtifactsPage(query, limit)
         }
     }
 
@@ -118,8 +131,9 @@ class MavenSearchService : Disposable {
         version: String?,
         fqcn: String,
     ): Boolean {
+        // 走带缓存的 listVersions：同一 artifact 的 release 只解析一次
         val resolved = version
-            ?: stableSource.listVersions(coordinates).release
+            ?: listVersions(coordinates).release
             ?: throw JarProbeException("no release version for ${coordinates.id}")
         return jarVerifier.contains(coordinates, resolved, fqcn)
     }

@@ -50,8 +50,46 @@ class MavenCentralSourceTest {
         val results = source(http).searchArtifacts("guava", limit = 5)
 
         assertEquals(5, results.size)
-        assertEquals(2, http.requested.size)
-        assertTrue(http.requested[1].startsWith("https://fallback.test/solr?"))
+        // 每个端点各尝试一次轻量重试：主端点 2 次失败后才换备用端点
+        assertEquals(3, http.requested.size)
+        assertTrue(http.requested.dropLast(1).all { it.startsWith("https://primary.test/solr?") })
+        assertTrue(http.requested.last().startsWith("https://fallback.test/solr?"))
+    }
+
+    /** 4xx 是确定性结果，不应白白重试。 */
+    @Test
+    fun `client errors are not retried`() {
+        val http = object : HttpFetcher by FakeHttpFetcher(emptyMap()) {
+            val calls = mutableListOf<String>()
+            override suspend fun get(url: String, accept: String, timeoutMs: Int): HttpResult {
+                calls += url
+                return HttpResult(400, "")
+            }
+        }
+
+        assertThrows(HttpException::class.java) {
+            runBlocking { source(http).searchArtifacts("guava", limit = 5) }
+        }
+        // 每个端点只打一次：400 不再重试，但换端点仍是对的（那是另一台服务器）
+        assertEquals(2, http.calls.size)
+    }
+
+    /** O3：首轮用更短的超时，避免一次挂住的请求让用户干等满 4 秒。 */
+    @Test
+    fun `first attempt uses a shorter timeout budget`() = runBlocking {
+        val budgets = mutableListOf<Int>()
+        val http = object : HttpFetcher by FakeHttpFetcher(
+            mapOf("https://primary.test/solr" to Fixtures.load("keyword-guava.json")),
+        ) {
+            override suspend fun get(url: String, accept: String, timeoutMs: Int): HttpResult {
+                budgets += timeoutMs
+                return HttpResult(200, Fixtures.load("keyword-guava.json"))
+            }
+        }
+
+        source(http).searchArtifacts("guava", limit = 5)
+
+        assertTrue("expected the first attempt to cap the timeout, got $budgets", budgets.first() <= 2_000)
     }
 
     @Test

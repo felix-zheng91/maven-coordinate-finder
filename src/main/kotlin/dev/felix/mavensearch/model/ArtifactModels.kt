@@ -10,6 +10,17 @@ data class ArtifactCoordinates(val groupId: String, val artifactId: String) {
     override fun toString(): String = id
 }
 
+/**
+ * 关键词搜索的一页结果。
+ *
+ * [totalFound] 是索引报告的总命中数（Solr `response.numFound`），
+ * 用于区分“只显示前 N 条”与“总共就这么多”。
+ */
+data class ArtifactSearchPage(
+    val docs: List<ArtifactSearchResult>,
+    val totalFound: Int? = null,
+)
+
 /** 关键词搜索命中的一个 artifact。 */
 data class ArtifactSearchResult(
     val coordinates: ArtifactCoordinates,
