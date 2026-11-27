@@ -67,6 +67,26 @@ intellijPlatform {
         """.trimIndent()
 
         changeNotes = """
+            <h3>1.0.1</h3>
+            <ul>
+                <li>Add a settings page: results per page, request timeout, search debounce,
+                    preferred repository (private Nexus or mirror), and whether to show
+                    approximate class matches.</li>
+                <li>Add a refresh action that clears cached results and searches again.</li>
+                <li>Filter the version list by text, show only releases, or sort by version.</li>
+                <li>Show the total number of matches and load further pages on demand.</li>
+                <li>Add a coordinates-only search mode for <code>groupId:artifactId</code>.</li>
+                <li>Fix: a network timeout or server error could be reported as "this class does
+                    not exist", and the wrong answer was cached.</li>
+                <li>Fix: if a private repository returned 404, the official repositories were never
+                    tried, so artifacts proxied only by them appeared to be missing.</li>
+                <li>Fix: verification results are now distinguishable &mdash; confirmed present,
+                    confirmed absent, verification failed, and not verified are shown separately.</li>
+                <li>Fix: <code>pom</code>, <code>aar</code>, and <code>war</code> artifacts are no
+                    longer probed as jars; they report "cannot confirm" instead of "absent".</li>
+                <li>Fix: switching sources no longer fires duplicate searches, and the version
+                    filter no longer slows down the more you use it.</li>
+            </ul>
             <h3>1.0.0</h3>
             <ul>
                 <li>Initial release.</li>
