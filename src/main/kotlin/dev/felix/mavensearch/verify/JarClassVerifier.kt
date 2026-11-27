@@ -181,10 +181,20 @@ class JarClassVerifier(
             location.offset + location.size - 1,
             timeoutMs(),
         )
-        // 注意：这里不能“吞掉 404 返回空字节”。空中央目录会让 containsEntry 给出
-        // false，从而把「这个仓库取不到中央目录」误报成「该类不存在」。
-        // 抛出去让仓库链去试下一个仓库，最坏情况也是“无法确认”。
-        hasUsablePayload(range.statusCode)
+        // 注意两点：
+        // 1. 不能“吞掉 404 返回空字节”——空中央目录会让 containsEntry 给出 false，
+        //    把「取不到中央目录」误报成「该类不存在」。
+        // 2. 这里的 404 也不能按 [MissingArtifactException] 上抛：尾窗已经证明
+        //    这个归档**存在**，只是目录区间取不到。按“本仓库没有该文件”处理，
+        //    会让仓库链在全部仓库都如此时得出「不存在」的错误结论。
+        //    因此统一转成 [JarProbeException]（本仓库载荷不可用），由仓库链继续尝试。
+        try {
+            hasUsablePayload(range.statusCode)
+        } catch (e: MissingArtifactException) {
+            throw JarProbeException(
+                "central directory range returned HTTP ${e.statusCode} in $url",
+            )
+        }
 
         sliceAt(range.bytes, range.startOffset, location.offset, location.size)?.let { return it }
 

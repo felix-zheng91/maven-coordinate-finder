@@ -125,6 +125,92 @@ class JarClassVerifierRepoFallbackTest {
         )
     }
 
+    /**
+     * 尾窗正常、但中央目录的 Range 请求 404。
+     *
+     * 这条路径曾经返回空字节数组，而空中央目录会让 containsEntry 给出 false——
+     * 于是「这个仓库取不到中央目录」被静默报成「该类不存在」。
+     * 正确行为是当作该仓库失败，继续问下一个。
+     */
+    @Test
+    fun `a failing central directory range falls through to the next repository`() = runBlocking {
+        val jar = TestJar.manyEntries(1500) // 中央目录超出尾窗，必须单独发 Range 请求
+        val http = RangeFailingHttp(jar, failingRepo = privateRepo)
+        val verifier = JarClassVerifier(
+            http,
+            repositories = { listOf(privateRepo, officialRepo) },
+        )
+
+        assertTrue(
+            "the class must be found via the official repository",
+            verifier.contains(coordinates, "1.0", "com.example.Entry1000"),
+        )
+        assertTrue(
+            "expected a range request to the official repository, got ${http.requested}",
+            http.requested.any { it.startsWith(officialRepo) },
+        )
+    }
+
+    /** 所有仓库的中央目录 Range 都失败时，结论必须是「无法确认」而不是「不存在」。 */
+    @Test
+    fun `a failing central directory range everywhere is not conclusive`() {
+        val jar = TestJar.manyEntries(1500)
+        val http = RangeFailingHttp(jar, failingRepo = null) // 两个仓库都失败
+        val verifier = JarClassVerifier(
+            http,
+            repositories = { listOf(privateRepo, officialRepo) },
+        )
+
+        var threw = false
+        try {
+            runBlocking { verifier.contains(coordinates, "1.0", "com.example.Entry1000") }
+        } catch (e: Exception) {
+            threw = true
+        }
+        assertTrue("a missing central directory must not become 'class absent'", threw)
+    }
+
+    private class RangeFailingHttp(
+        private val jar: ByteArray,
+        /** null 表示两个仓库的 Range 都失败。 */
+        private val failingRepo: String?,
+    ) : HttpFetcher {
+
+        val requested = mutableListOf<String>()
+
+        override suspend fun get(url: String, accept: String, timeoutMs: Int) = HttpResult(404, "")
+
+        override suspend fun getSuffix(
+            url: String,
+            suffixBytes: Int,
+            timeoutMs: Int,
+        ): BinaryRange {
+            requested += url
+            val size = minOf(suffixBytes, jar.size)
+            val start = jar.size - size
+            return BinaryRange(
+                jar.copyOfRange(start, jar.size),
+                start.toLong(),
+                jar.size.toLong(),
+                206,
+            )
+        }
+
+        override suspend fun getRange(
+            url: String,
+            start: Long,
+            end: Long,
+            timeoutMs: Int,
+        ): BinaryRange {
+            requested += url
+            val fails = failingRepo == null || url.startsWith(failingRepo)
+            if (fails) return BinaryRange(ByteArray(0), 0, 0, 404)
+            val from = start.toInt()
+            val to = (end.toInt() + 1).coerceAtMost(jar.size)
+            return BinaryRange(jar.copyOfRange(from, to), start, jar.size.toLong(), 206)
+        }
+    }
+
     private enum class Outcome { OK, MISSING, NETWORK_FAILURE, NOT_A_ZIP }
 
     private class MixedHttp(

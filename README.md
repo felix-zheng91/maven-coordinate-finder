@@ -172,7 +172,7 @@ src/main/kotlin/dev/felix/mavensearch/
 ./gradlew test
 ```
 
-100 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
+102 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
 片段生成、数据源回退（端点 + 仓库）、缓存 single-flight、设置序列化往返、
 jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景与 Content-Range 解析）、
 打包类型语义、版本排序、坐标意图，以及在真实平台环境里构造面板与设置界面。
