@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.felix"
-version = "1.0.0"
+version = "1.0.1"
 
 // 本机相关配置放在 local.properties（已 gitignore）：
 //   localIdePath=/path/to/IntelliJ IDEA
