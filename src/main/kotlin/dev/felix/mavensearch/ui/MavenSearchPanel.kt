@@ -34,7 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.awt.BorderLayout
 import java.awt.FlowLayout
@@ -44,6 +43,7 @@ import java.awt.event.ActionEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.JButton
 import javax.swing.JCheckBox
@@ -64,6 +64,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
 
     private val queryField = JBTextField()
+    private val searchButton = JButton()
     private val sourceCombo = ComboBox<SourceItem>()
     private val modeCombo = ComboBox<SearchMode>()
     private val intentLabel = JBLabel()
@@ -98,6 +99,16 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private var versionGeneration = 0L
 
     private var lastRows: List<ArtifactRow> = emptyList()
+
+    /**
+     * 上一次真正发起搜索的查询串与时刻。
+     *
+     * 搜索现在由用户显式触发，唯一还会连续触发它的是按住的回车（键盘重复）。
+     * 记下这两个值就能在同一查询的连击里挡住重复请求。
+     */
+    private var lastTriggeredQuery: String? = null
+    private var lastTriggeredAt: Long = 0L
+
     /** 关键词搜索已取回的条数与索引报告的总数，用于“加载更多”。 */
     private var keywordQuery: String? = null
     private var keywordTotal: Int? = null
@@ -105,7 +116,25 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private var persistentStatus: String = ""
     private var initializing = true
 
+    private var resultsPhase: ResultsPhase = ResultsPhase.IDLE
+    /** 当前阶段对应的查询串，用于把"正在搜索什么"写进结果框。 */
+    private var resultsPhaseQuery: String = ""
+    /** 失败阶段要展示的错误摘要（如 HTTP 状态码）。 */
+    private var resultsPhaseDetail: String = ""
+    /** 本轮搜索的开始时刻（System.nanoTime），结果框据此显示已用秒数。 */
+    private var resultsPhaseStartedAt: Long = 0L
+
     private val statusResetTimer = Timer(2000) { restoreStatus() }.apply { isRepeats = false }
+
+    /**
+     * 结果框进度心跳。
+     *
+     * 一次请求可能持续数秒（类名降级路径还要逐个校验 jar）。只写一次静态的"搜索中…"
+     * 与卡死无法区分，所以按固定节拍重绘已用时间，让用户看到它确实在走。
+     */
+    private val resultsProgressTimer = Timer(250) { updateResultsPlaceholder() }.apply {
+        isRepeats = true
+    }
 
     val component: JComponent
 
@@ -125,8 +154,30 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     // ---------------------------------------------------------------- 搜索
 
-    private fun scheduleSearch(immediate: Boolean) {
+    /**
+     * 显式触发一次搜索。
+     *
+     * 只有搜索按钮、回车、刷新这三个用户动作会走到这里。打字不再自动搜索：
+     * 自动搜索会在每输入一个字符后就发请求，结果框在没有明确意图的情况下被反复改写，
+     * 用户既没法把一句话打完，也分不清框里的结果对应的是哪一次输入。
+     *
+     * [force] 用于"刷新"这类明确要求重来的动作，跳过重复判定。
+     */
+    private fun startSearch(force: Boolean = false) {
         val text = queryField.text.trim()
+
+        // 防抖从"输入停顿"改成"两次搜索的最小间隔"：现在搜索由用户显式触发，
+        // 唯一还会连续触发它的就是按住回车（键盘自动重复）。同一查询在窗口内重复触发不重发，
+        // 否则每次按键都会取消上一个请求，既浪费一轮往返，也让结果框来回闪。
+        val now = System.nanoTime()
+        val sameQuery = text == lastTriggeredQuery
+        if (!force && sameQuery) {
+            val inFlight = searchJob?.isActive == true
+            val sinceMs = (now - lastTriggeredAt) / 1_000_000
+            if (inFlight || sinceMs < settings.debounceMs.coerceAtLeast(0)) return
+        }
+
+        // 先取消在途请求，再判断输入是否为空：清空输入同样意味着上一轮结果作废
         val generation = ++searchGeneration
         searchJob?.cancel()
         verificationJob?.cancel()
@@ -137,22 +188,30 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             return
         }
 
+        lastTriggeredQuery = text
+        lastTriggeredAt = now
+
         val mode = modeCombo.selectedItem as? SearchMode ?: SearchMode.AUTO
         val intent = resolveIntent(text, mode)
         updateIntentHint(intent)
 
         if (mode == SearchMode.CLASS && !text.contains('.')) {
             clearResults()
-            persistentStatus = MavenSearchBundle.message("status.class.needs.fqcn")
+            // 这次输入被前置校验挡下，根本没有发起请求；结果框必须说明原因，
+            // 否则它停在"输入关键词开始搜索"，用户会以为搜索静默失败了。
+            val hint = MavenSearchBundle.message("status.class.needs.fqcn")
+            persistentStatus = hint
             restoreStatus()
+            resultsPhase = ResultsPhase.NOTICE
+            resultsPhaseDetail = hint
+            updateResultsPlaceholder()
             return
         }
 
-        val delayMs = if (immediate) 0L else settings.debounceMs.coerceAtLeast(0).toLong()
-
         searchJob = uiScope.launch {
-            delay(delayMs)
-            setSearching(true)
+            // 一次请求可能持续数秒（含降级路径的 jar 校验），结果框必须在等待期间就变成"搜索中"，
+            // 否则整个往返过程中框里一直是上一次的内容，用户看不出这次搜索有没有真的发出去。
+            showSearching(text)
             try {
                 val startedAt = System.nanoTime()
                 val outcome = runQuery(text, intent)
@@ -166,7 +225,7 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             } finally {
                 // 世代号不匹配的早退分支也必须复位，否则复制按钮会一直停留在 disabled；
                 // 但已被新搜索取代的旧请求不能复位后者的忙碌状态。
-                if (generation == searchGeneration) setSearching(false)
+                if (generation == searchGeneration) finishSearching()
             }
         }
     }
@@ -261,6 +320,15 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         renderRows()
         persistentStatus = buildStatus(outcome, elapsedMs)
         restoreStatus()
+
+        // 结果框的空态要分清三种"空"：真的有命中被全部过滤掉、索引没命中、还是失败了。
+        // 之前它只会回到"输入关键词开始搜索"，看起来像用户没搜过。
+        resultsPhase = when {
+            artifactModel.size > 0 -> ResultsPhase.RESULTS
+            outcome.rows.isNotEmpty() -> ResultsPhase.FILTERED
+            else -> ResultsPhase.NO_RESULTS
+        }
+        updateResultsPlaceholder()
 
         // 降级路径本身已经逐条校验过 jar，不需要再验一遍
         if (outcome.kind == OutcomeKind.CLASS && !outcome.degraded) {
@@ -422,7 +490,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             return
         }
         flashStatus(MavenSearchBundle.message("status.cacheCleared"))
-        scheduleSearch(immediate = true)
+        // 刷新是用户明确要求重来一次，必须真的重发，不受"同一查询连击"的抑制
+        startSearch(force = true)
     }
 
     /** 还有未取回的命中时才显示“加载更多”。 */
@@ -453,6 +522,9 @@ class MavenSearchPanel(private val project: Project) : Disposable {
                 throw e
             } catch (e: Exception) {
                 showError(e)
+                // 翻页失败时已有结果还在框里，阶段不能停在 FAILED
+                resultsPhase = ResultsPhase.RESULTS
+                updateResultsPlaceholder()
                 updateLoadMoreButton()
                 return@launch
             }
@@ -464,6 +536,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             lastRows = lastRows + appended
             keywordTotal = page.totalFound ?: keywordTotal
             renderRows()
+            resultsPhase = if (lastRows.isEmpty()) ResultsPhase.NO_RESULTS else ResultsPhase.RESULTS
+            updateResultsPlaceholder()
             persistentStatus = MavenSearchBundle.message(
                 "status.found.paged",
                 lastRows.size,
@@ -475,13 +549,79 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         }
     }
 
-    private fun setSearching(busy: Boolean) {
-        if (busy) {
-            persistentStatus = MavenSearchBundle.message("status.searching")
-            restoreStatus()
-        }
-        copyButton.isEnabled = !busy && canCopy()
+    /**
+     * 进入"搜索中"：清掉上一轮的行，并把结果框、状态栏一起切到进行态。
+     *
+     * 只改状态栏不够：结果框会一直留着上一次的行，用户在等待期间看到的就是旧结果，
+     * 根本判断不出这次输入到底有没有被搜索（类名降级路径要逐条校验 jar，可能等上数秒）。
+     */
+    private fun showSearching(query: String) {
+        resultsPhase = ResultsPhase.SEARCHING
+        resultsPhaseQuery = query
+        resultsPhaseDetail = ""
+        resultsPhaseStartedAt = System.nanoTime()
+
+        // 旧结果必须立刻消失，否则"搜索中"与上一次的命中会同时出现在框里
+        lastRows = emptyList()
+        keywordQuery = null
+        keywordTotal = null
+        updateLoadMoreButton()
+        showRelocatedCheck.isVisible = false
+        artifactModel.removeAll()
+        clearVersions()
+
+        persistentStatus = MavenSearchBundle.message("status.searching")
+        restoreStatus()
+        copyButton.isEnabled = false
+
+        updateResultsPlaceholder()
+        resultsProgressTimer.restart()
     }
+
+    /** 本轮落定：停心跳，并保证结果框不会永远停在"搜索中…"。 */
+    private fun finishSearching() {
+        resultsProgressTimer.stop()
+        if (resultsPhase == ResultsPhase.SEARCHING) {
+            // 没有被任何结果接手的取消：复位成空态，而不是留一句"搜索中…"
+            resultsPhase = if (resultsPhaseQuery.isEmpty()) ResultsPhase.IDLE else ResultsPhase.NO_RESULTS
+        }
+        updateResultsPlaceholder()
+        copyButton.isEnabled = canCopy()
+    }
+
+    /**
+     * 结果框里那行说明文字的唯一出口。
+     *
+     * 列表为空时它就是这个框的全部可见内容，所以状态（进行中/空/被过滤/失败）
+     * 必须与列表内容由同一处决定；分散写入会出现"框里说没找到、状态栏说找到 3 个"。
+     */
+    private fun updateResultsPlaceholder() {
+        val text = when (resultsPhase) {
+            ResultsPhase.IDLE, ResultsPhase.RESULTS ->
+                MavenSearchBundle.message("artifact.empty")
+
+            ResultsPhase.SEARCHING -> MavenSearchBundle.message(
+                "artifact.searching",
+                resultsPhaseQuery,
+                elapsedSeconds(),
+            )
+
+            ResultsPhase.NO_RESULTS ->
+                MavenSearchBundle.message("artifact.no.results", resultsPhaseQuery)
+
+            ResultsPhase.FILTERED ->
+                MavenSearchBundle.message("artifact.filtered", lastRows.size)
+
+            ResultsPhase.FAILED ->
+                MavenSearchBundle.message("artifact.error", resultsPhaseDetail)
+
+            ResultsPhase.NOTICE -> resultsPhaseDetail
+        }
+        artifactList.emptyText.text = text
+    }
+
+    private fun elapsedSeconds(): String =
+        String.format(Locale.ROOT, "%.1f", (System.nanoTime() - resultsPhaseStartedAt) / 1e9)
 
     // ---------------------------------------------------------------- 版本
 
@@ -565,6 +705,13 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         clearVersions()
         persistentStatus = ""
         restoreStatus()
+
+        // 清空输入框后结果框要回到初始空态，别的阶段（尤其"搜索中"）不能残留
+        resultsProgressTimer.stop()
+        resultsPhase = ResultsPhase.IDLE
+        resultsPhaseQuery = ""
+        resultsPhaseDetail = ""
+        updateResultsPlaceholder()
     }
 
     // ---------------------------------------------------------------- 复制
@@ -621,6 +768,12 @@ class MavenSearchPanel(private val project: Project) : Disposable {
         val message = error.message ?: error.javaClass.simpleName
         persistentStatus = MavenSearchBundle.message("status.error", message)
         restoreStatus()
+
+        // 失败时结果框同样是空的：只说"输入关键词开始搜索"会让用户以为搜索没发出去
+        resultsPhase = ResultsPhase.FAILED
+        resultsPhaseDetail = message
+        updateResultsPlaceholder()
+
         NotificationGroupManager.getInstance()
             .getNotificationGroup("Maven Search")
             .createNotification(
@@ -635,6 +788,11 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     private fun configureWidgets() {
         queryField.emptyText.text = MavenSearchBundle.message("search.placeholder")
+
+        searchButton.text = MavenSearchBundle.message("button.search")
+        searchButton.toolTipText = MavenSearchBundle.message("button.search.tooltip")
+        // 空输入时没什么可搜的；打字过程中这个状态会跟着更新
+        searchButton.isEnabled = false
 
         sourceCombo.renderer = listCellRenderer<SourceItem> { it?.displayName ?: "" }
         modeCombo.renderer = listCellRenderer<SearchMode> { it?.let { mode -> modeLabel(mode) }.orEmpty() }
@@ -651,7 +809,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
         artifactList.selectionMode = ListSelectionModel.SINGLE_SELECTION
         artifactList.cellRenderer = ArtifactCellRenderer()
-        artifactList.emptyText.text = MavenSearchBundle.message("artifact.empty")
+        // 初始空态也走统一出口，避免这里和阶段切换各写一处、两边说法不一致
+        updateResultsPlaceholder()
 
         versionList.selectionMode = ListSelectionModel.SINGLE_SELECTION
         versionList.cellRenderer = VersionCellRenderer()
@@ -709,9 +868,8 @@ class MavenSearchPanel(private val project: Project) : Disposable {
      */
     private fun applySourceCapabilities(item: SourceItem) {
         val capabilities = item.capabilities
-        // removeAllItems/addItem 会逐个触发已安装的 ActionListener，
-        // 每次都会 scheduleSearch(immediate=true)。重建期间先摘掉监听，
-        // 由调用方在重建后决定是否真的需要搜索。
+        // removeAllItems/addItem 会逐个触发已安装的 ActionListener。
+        // 重建期间先摘掉监听，由调用方在重建后决定是否真的需要搜索。
         val listeners = modeCombo.actionListeners
         listeners.forEach { modeCombo.removeActionListener(it) }
         try {
@@ -737,9 +895,12 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     private fun installListeners() {
         queryField.document.addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(e: DocumentEvent) = scheduleSearch(immediate = false)
-            override fun removeUpdate(e: DocumentEvent) = scheduleSearch(immediate = false)
-            override fun changedUpdate(e: DocumentEvent) = scheduleSearch(immediate = false)
+            // 打字只更新意图提示，不发请求、不动结果框。
+            override fun insertUpdate(e: DocumentEvent) = onQueryEdited()
+
+            override fun removeUpdate(e: DocumentEvent) = onQueryEdited()
+
+            override fun changedUpdate(e: DocumentEvent) = onQueryEdited()
         })
 
         sourceCombo.addActionListener {
@@ -748,13 +909,14 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             settings.sourceId = item.source.id
             // 能力声明决定哪些模式可用：不再等到 searchByClassName 里 check() 才炸
             applySourceCapabilities(item)
-            scheduleSearch(immediate = true)
+            // 换数据源只改变"下次搜索怎么搜"，不自动发请求、不动结果框。
+            // 结果框的内容永远对应用户明确发起的那一次搜索。
+            updateIntentHint()
         }
 
         modeCombo.addActionListener {
             if (initializing) return@addActionListener
             updateIntentHint()
-            scheduleSearch(immediate = true)
         }
 
         artifactList.addListSelectionListener { event ->
@@ -771,14 +933,25 @@ class MavenSearchPanel(private val project: Project) : Disposable {
             if (initializing) return@addActionListener
             settings.showRelocatedClassMatches = showRelocatedCheck.isSelected
             renderRows()
+            // 全部命中被这个开关隐藏时，框里必须说明是被过滤掉的，而不是"没有找到"
+            if (lastRows.isNotEmpty()) {
+                resultsPhase = if (artifactModel.size > 0) ResultsPhase.RESULTS else ResultsPhase.FILTERED
+                updateResultsPlaceholder()
+            }
         }
     }
 
     private fun installKeyBindings() {
-        // 搜索框里按 Enter 跳过防抖，立即搜索
-        queryField.addActionListener { scheduleSearch(immediate = true) }
+        // 回车是搜索的唯一键盘入口，与搜索按钮完全等价
+        queryField.addActionListener { startSearch() }
+        searchButton.addActionListener { startSearch() }
+        // 清空输入是用户明确的"重来"信号：文字清掉，结果框也回到空态。
+        // 光清文字会把上一次的结果留在框里，看起来像是清空没生效。
         queryField.registerKeyboardAction(
-            { queryField.text = "" },
+            {
+                queryField.text = ""
+                startSearch()
+            },
             KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
             JComponent.WHEN_FOCUSED,
         )
@@ -804,6 +977,25 @@ class MavenSearchPanel(private val project: Project) : Disposable {
                 if (event.clickCount == 2) copySelected()
             }
         })
+    }
+
+    /**
+     * 输入框内容变化的唯一处理点。
+     *
+     * 打字本身不搜索：只刷新"这次输入会被解释成什么"的提示和搜索按钮的可用性。
+     * 结果框保持原样，直到用户按下搜索按钮或回车——这样框里的内容永远对应用户
+     * 明确发起的那一次搜索。
+     */
+    private fun onQueryEdited() {
+        updateIntentHint()
+        // 空输入没得搜；按钮状态跟着输入走，用户不必按一次才知道不能搜
+        searchButton.isEnabled = queryField.text.trim().isNotEmpty()
+
+        // 关键：这里不碰结果框，也不取消在途请求。
+        // 结果框的内容始终对应"最近一次被触发的搜索"，这是用户能依赖的唯一不变式。
+        // 若在这里清空，全选重打会先经过空文本，框会先闪成空态再停在那儿等回车；
+        // 若在这里取消，用户清空输入后框会卡在半截的"搜索中"文案上。
+        // 想让框回到空态，回车/搜索按钮在空输入下就会做到（见 startSearch 的空分支）。
     }
 
     private fun updateIntentHint(intent: QueryIntent? = null) {
@@ -832,12 +1024,14 @@ class MavenSearchPanel(private val project: Project) : Disposable {
     private fun buildComponent(): JComponent {
         val searchRow = JPanel(BorderLayout(6, 0)).apply {
             add(queryField, BorderLayout.CENTER)
-            add(sourceCombo, BorderLayout.EAST)
+            // 搜索按钮紧贴输入框：它是主要的执行动作，放进右下角的动作组会离输入太远
+            add(searchButton, BorderLayout.EAST)
         }
 
         val modeRow = JPanel(BorderLayout(6, 0)).apply {
             add(modeCombo, BorderLayout.WEST)
             add(intentLabel, BorderLayout.CENTER)
+            add(sourceCombo, BorderLayout.EAST)
         }
 
         val north = JPanel(BorderLayout(0, 4)).apply {
@@ -901,10 +1095,35 @@ class MavenSearchPanel(private val project: Project) : Disposable {
 
     override fun dispose() {
         statusResetTimer.stop()
+        // 心跳不随 uiScope 一起消亡：它挂在 Swing Timer 上，面板销毁后仍会回调
+        resultsProgressTimer.stop()
         uiScope.cancel()
     }
 
     private enum class OutcomeKind { KEYWORD, CLASS }
+
+    /**
+     * 结果框当前处在哪个阶段。
+     *
+     * 结果框同时承担"进行中提示"和"结果列表"两个职责，阶段必须显式记录：
+     * 列表为空时，空态文字就是这个框的全部内容，靠列表状态反推阶段是推不出来的。
+     */
+    private enum class ResultsPhase {
+        /** 还没搜索过，或输入框被清空 */
+        IDLE,
+        /** 请求已发出，等结果 */
+        SEARCHING,
+        /** 列表里有行 */
+        RESULTS,
+        /** 请求成功但索引没有任何命中 */
+        NO_RESULTS,
+        /** 有命中，但全部被过滤条件挡掉 */
+        FILTERED,
+        /** 请求失败 */
+        FAILED,
+        /** 没有发起请求，直接提示原因（如类名模式要求全限定名） */
+        NOTICE,
+    }
 
     private data class QueryOutcome(
         val rows: List<ArtifactRow>,

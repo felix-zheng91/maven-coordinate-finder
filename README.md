@@ -52,13 +52,14 @@ mise use java@temurin-25.0.4+101.0.LTS
 
 1. 打开右侧 **Maven Coordinates** 工具窗口；
 2. 输入关键词（`guava`）、坐标（`com.google.guava:guava`）或完整类名（`com.google.gson.Gson`）；
-3. 选中左侧 artifact，下方会列出 `maven-metadata.xml` 里的全部版本；
-4. 在版本上按 `Enter` / 双击 / `Ctrl+C`，或点「复制」，把片段写入剪贴板。
+3. 按 **Enter** 或点输入框右侧的 **搜索** 按钮发起搜索（打字本身不会搜索）；
+4. 选中左侧 artifact，下方会列出 `maven-metadata.xml` 里的全部版本；
+5. 在版本上按 `Enter` / 双击 / `Ctrl+C`，或点「复制」，把片段写入剪贴板。
 
 | 操作 | 快捷键 |
 |---|---|
-| 立即搜索（跳过防抖） | `Enter` |
-| 清空搜索框 | `Esc` |
+| 搜索 | 输入框内 `Enter`，或点「搜索」按钮 |
+| 清空搜索框与结果框 | `Esc` |
 | 复制选中版本 | `Enter` / 双击 / `Ctrl+C` |
 
 底部下拉框可切换片段格式：Maven XML / Gradle Groovy / Gradle Kotlin DSL / 仅坐标。
@@ -74,7 +75,7 @@ mise use java@temurin-25.0.4+101.0.LTS
 |---|---|
 | 每页结果数 | 关键词搜索一次取回的条数（配合「加载更多」继续翻页） |
 | 请求超时 | 单次请求的超时毫秒数 |
-| 搜索防抖 | 输入停止多久后触发搜索 |
+| 搜索防抖 | 两次搜索之间的最小间隔（毫秒），防止按住回车重复发请求 |
 | 首选仓库地址 | 私有 Nexus / 镜像，留空使用官方仓库。首选仓库返回 404（未代理该 artifact）或发生故障时都会继续尝试官方仓库 |
 | 显示近似结果 | 类名反查时是否展示 shade/relocate 的副本 |
 
@@ -161,7 +162,9 @@ src/main/kotlin/dev/felix/mavensearch/
 
 设计要点：
 
-- **防串台**：防抖 + Job 取消 + **世代号比对**。取消打断不了阻塞的 socket 读，只有回 EDT
+- **显式触发**：打字只更新意图提示，不发请求；搜索由「搜索」按钮或 `Enter` 发起，
+  结果框的内容始终对应用户明确发起的那一次搜索。
+- **防串台**：Job 取消 + **世代号比对**。取消打断不了阻塞的 socket 读，只有回 EDT
   后比对世代号才能保证旧请求不覆盖新结果。
 - **可测试**：HTTP 全部走 `HttpFetcher` 接口注入，单元测试用真实响应 fixture，完全离线。
 - **不信任远端数据**：坐标先过白名单再拼进片段；`maven-metadata.xml` 解析关闭外部实体防 XXE。
@@ -172,7 +175,9 @@ src/main/kotlin/dev/felix/mavensearch/
 ./gradlew test
 ```
 
-102 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
+111 个测试：Solr JSON 解析、metadata 解析（含 XXE 拒绝）、URL/Lucene 转义、输入分类、
 片段生成、数据源回退（端点 + 仓库）、缓存 single-flight、设置序列化往返、
 jar 中央目录解析与 HTTP Range 校验（含服务器忽略 Range 的场景与 Content-Range 解析）、
-打包类型语义、版本排序、坐标意图，以及在真实平台环境里构造面板与设置界面。
+打包类型语义、版本排序、坐标意图、搜索结果框的阶段文案与显式触发
+（打字不搜索 / 回车与按钮各触发一次 / 连击不重发 / 全选重打不闪空框 / Esc 同时清空输入与结果框），
+以及在真实平台环境里构造面板与设置界面。
