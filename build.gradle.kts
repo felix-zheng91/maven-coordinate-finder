@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.felix"
-version = "1.0.1"
+version = "1.1.0"
 
 // 本机相关配置放在 local.properties（已 gitignore）：
 //   localIdePath=/path/to/IntelliJ IDEA
@@ -67,6 +67,17 @@ intellijPlatform {
         """.trimIndent()
 
         changeNotes = """
+            <h3>1.1.0</h3>
+            <ul>
+                <li>Search now runs only when you ask for it: press <code>Enter</code> in the
+                    search field or click the new <b>Search</b> button. Typing no longer fires
+                    requests or rewrites the results box.</li>
+                <li>The results box keeps the previous results until a new search starts, and
+                    shows its progress only for the search you triggered.</li>
+                <li>Change: the <i>search debounce</i> setting now sets the minimum interval
+                    between two searches, so holding <code>Enter</code> down does not spam the
+                    network. It no longer applies to typing, which no longer searches.</li>
+            </ul>
             <h3>1.0.1</h3>
             <ul>
                 <li>Add a settings page: results per page, request timeout, search debounce,
